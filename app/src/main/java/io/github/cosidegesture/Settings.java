@@ -1,6 +1,7 @@
 package io.github.cosidegesture;
 
 import android.content.SharedPreferences;
+import java.util.Map;
 
 final class Settings {
     static final String PREFS = "cosidegesture";
@@ -9,6 +10,8 @@ final class Settings {
     static final String CORNERS = "corners";
     static final String SPLIT = "split";
     static final String FAR = "far";
+    static final String CORNER_SPLIT = "corner_split";
+    static final String CORNER_FAR = "corner_far_enabled";
     static final String PREVIEW = "preview";
     static final String HAPTIC = "haptic";
     static final String RELEASE = "release";
@@ -20,7 +23,6 @@ final class Settings {
     static final String FAN_OUTER = "fan_outer";
     static final String UP_ANGLE = "up_angle";
     static final String DOWN_ANGLE = "down_angle";
-    static final int[][] FAN_BOUNDARIES = {{-25, 25}, {-60, -30, 0, 30}, {0}};
 
     enum Action {
         SYSTEM("系统默认"), NONE("无动作"), BACK("返回"), HOME("主页"),
@@ -36,6 +38,12 @@ final class Settings {
             this.label = label;
         }
 
+        private static final Action[] VALUES = values();
+
+        static Action fromId(int id) {
+            return id >= 0 && id < VALUES.length ? VALUES[id] : SYSTEM;
+        }
+
         boolean hasTarget() {
             return this == OPEN_APP || this == OPEN_ACTIVITY || this == OPEN_LINK || this == INTENT_URI;
         }
@@ -46,12 +54,44 @@ final class Settings {
         return kind + (left ? "_left_" : "_right_") + tier + "_" + zone;
     }
 
-    static Action action(SharedPreferences prefs, String slot) {
-        return Action.valueOf(prefs.getString(slot, Action.SYSTEM.name()));
+    static int actionId(Map<String, ?> values, String slot, int fallback) {
+        Object value = values.get(slot);
+        if (value instanceof Integer id) return id;
+        if (value instanceof String name) return Action.valueOf(name).ordinal();
+        return fallback;
     }
 
-    static String target(SharedPreferences prefs, String slot) {
-        return prefs.getString(slot + "_target", "");
+    static void migrate(SharedPreferences prefs) {
+        if (prefs.getBoolean("editor_preferences", false)) return;
+        var values = prefs.getAll();
+        var editor = prefs.edit();
+        var targets = SideGestureTargetStore.parse(SideGestureTargetStore.readRaw(prefs));
+        for (String[][] groups : new String[][][]{SettingsStore.SIDE_GESTURE_ACTION_KEYS,
+                SettingsStore.CORNER_GESTURE_ACTION_KEYS, SettingsStore.SIDE_GESTURE_FAN_ACTION_KEYS}) {
+            for (String[] group : groups) {
+                for (String key : group) {
+                    Object value = values.get(key);
+                    if (!(value instanceof String name)) {
+                        if (value == null && !values.isEmpty()) {
+                            editor.putInt(key, SettingsStore.SIDE_GESTURE_ACTION_SYSTEM);
+                        }
+                        continue;
+                    }
+                    Action action = Action.valueOf(name);
+                    int id = action.ordinal();
+                    String target = prefs.getString(key + "_target", "");
+                    if (action.hasTarget() && !target.isEmpty()) {
+                        id = SideGestureTargetStore.nextId(targets);
+                        targets.add(new SideGestureTargetStore.Target(id, action.ordinal(), target, target, ""));
+                    }
+                    editor.putInt(key, id).remove(key + "_target");
+                }
+            }
+        }
+        editor.putBoolean(CORNER_SPLIT, prefs.getBoolean(SPLIT, false));
+        editor.putBoolean(CORNER_FAR, prefs.getBoolean(FAR, false));
+        editor.putString(SettingsStore.KEY_SIDE_GESTURE_TARGETS_JSON, SideGestureTargetStore.encode(targets));
+        editor.putBoolean("editor_preferences", true).apply();
     }
 
     static int[] distances(SharedPreferences prefs, boolean corner) {
@@ -61,15 +101,6 @@ final class Settings {
         int middle = Math.max(near + 1, prefs.getInt(keys[1], defaults[1]));
         int far = Math.max(middle + 1, prefs.getInt(keys[2], defaults[2]));
         return new int[]{near, middle, far};
-    }
-
-    static int[] fanBoundaries(SharedPreferences prefs, boolean left, int tier) {
-        int[] boundaries = FAN_BOUNDARIES[tier].clone();
-        if (tier == 2) return boundaries;
-        for (int i = 0; i < boundaries.length; i++) {
-            boundaries[i] = prefs.getInt(boundaryKey(left, tier, i), boundaries[i]);
-        }
-        return boundaries;
     }
 
     static String boundaryKey(boolean left, int tier, int index) {

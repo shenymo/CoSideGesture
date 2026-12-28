@@ -19,37 +19,81 @@ final class Gesture {
     private int fanTier = -1;
     private int fanZone = -1;
     final long downTime;
+    private final float startY;
     Selection preview;
     boolean consumed;
     boolean actionReady;
 
-    record Selection(Settings.Action action, String target) { }
+    static final class Selection {
+        private final Settings.Action action;
+        private final SideGestureTargetStore.Target target;
+
+        Selection(Settings.Action action, SideGestureTargetStore.Target target) {
+            this.action = action;
+            this.target = target;
+        }
+
+        Settings.Action action() {
+            return action;
+        }
+
+        SideGestureTargetStore.Target target() {
+            return target;
+        }
+
+        String label() {
+            return target != null && !target.customName.isEmpty() ? target.customName : action.label;
+        }
+    }
 
     Gesture(SharedPreferences prefs, MotionEvent down, float density, boolean left, boolean corner) {
         this.left = left;
         this.corner = corner;
         downTime = down.getDownTime();
+        startY = down.getY();
         fan = !corner && prefs.getBoolean(Settings.FAN, false);
-        split = fan || prefs.getBoolean(Settings.SPLIT, false);
-        far = split && prefs.getBoolean(Settings.FAR, false);
+        split = fan || prefs.getBoolean(corner ? Settings.CORNER_SPLIT : Settings.SPLIT, false);
+        far = split && prefs.getBoolean(corner ? Settings.CORNER_FAR : Settings.FAR, false);
         release = corner || split || prefs.getBoolean(Settings.RELEASE, true);
         int[] distances = Settings.distances(prefs, corner);
         nearDistance = distances[0] * density;
         middleDistance = split ? distances[1] * density : Float.POSITIVE_INFINITY;
         farDistance = fan ? middleDistance + prefs.getInt(Settings.FAN_OUTER, 80) * density
                 : far ? distances[2] * density : Float.POSITIVE_INFINITY;
-        float up = prefs.getInt(Settings.UP_ANGLE, 24);
-        float downAngle = prefs.getInt(Settings.DOWN_ANGLE, 24);
+        float up = prefs.getInt(SettingsStore.KEY_ASSISTANT_GESTURE_UP_ANGLE,
+                prefs.getInt(Settings.UP_ANGLE, 24) * 10) / 10f;
+        float downAngle = prefs.getInt(SettingsStore.KEY_ASSISTANT_GESTURE_DOWN_ANGLE,
+                prefs.getInt(Settings.DOWN_ANGLE, 24) * 10) / 10f;
+        float minimumVertical = prefs.getInt(SettingsStore.KEY_ASSISTANT_GESTURE_MIN_VERTICAL_DP, 24);
         state.begin(down.getX(), down.getY(), nearDistance, 12 * density, left,
-                up, downAngle, 24 * density);
+                up, downAngle, minimumVertical * density);
+        int[][] actions = corner ? SettingsStore.readCornerGestureActions(prefs, true)
+                : fan ? SettingsStore.readSideGestureFanActions(prefs)
+                : SettingsStore.readSideGestureActions(prefs, true);
+        int side = left ? 0 : 1;
+        if (fan) {
+            boundaries[0] = SettingsStore.readSideGestureFanBoundaries(prefs,
+                    SettingsStore.SIDE_GESTURE_FAN_SHORT_BOUNDARY_KEYS[side], new int[]{-250, 250});
+            boundaries[1] = SettingsStore.readSideGestureFanBoundaries(prefs,
+                    SettingsStore.SIDE_GESTURE_FAN_LONG_BOUNDARY_KEYS[side], new int[]{-600, -300, 0, 300});
+        }
+        var targets = SideGestureTargetStore.parse(SideGestureTargetStore.readRaw(prefs));
         for (int tier = 0; tier < selections.length; tier++) {
-            if (fan && tier < 2) boundaries[tier] = Settings.fanBoundaries(prefs, left, tier);
-            int count = corner ? 1 : !fan ? 3 : Settings.FAN_BOUNDARIES[tier].length + 1;
+            int count = actions[tier].length / 2;
             selections[tier] = new Selection[count];
             for (int zone = 0; zone < count; zone++) {
-                String slot = Settings.slot(left, fan, corner, tier, zone);
-                selections[tier][zone] = new Selection(Settings.action(prefs, slot),
-                        Settings.target(prefs, slot));
+                int id = actions[tier][side * count + zone];
+                SideGestureTargetStore.Target target = null;
+                if (SideGestureTargetStore.isDynamicAction(id)) {
+                    for (var candidate : targets) {
+                        if (candidate.id == id) {
+                            target = candidate;
+                            break;
+                        }
+                    }
+                }
+                selections[tier][zone] = new Selection(
+                        Settings.Action.fromId(target == null ? id : target.type), target);
             }
         }
     }
@@ -61,6 +105,10 @@ final class Gesture {
         }
         state.move(event.getX(), event.getY(), event.getPointerCount());
         return select();
+    }
+
+    float anchorY(float endY) {
+        return (startY + endY) / 2f;
     }
 
     boolean atReleaseOnly() {
@@ -86,22 +134,21 @@ final class Gesture {
     }
 
     private Selection select() {
-        if (corner && !(state.verticalDelta() < -state.inwardDistance() * .5f)) return null;
+        if (corner && state.verticalDelta() >= 0f) return null;
         if (!(fan || corner ? state.readyForFan(nearDistance) : state.ready())) return null;
         float distance = state.travelDistance();
-        int tier = distance >= farDistance ? 2 : distance >= middleDistance ? 1 : 0;
+        int tier = SettingsStore.sideGestureTier(distance, middleDistance, farDistance);
         int zone = corner ? 0 : fan ? fanZone(tier) : state.direction();
         return selections[tier][zone];
     }
 
     private int fanZone(int tier) {
-        int[] ends = tier == 2 ? Settings.FAN_BOUNDARIES[2] : boundaries[tier];
+        int[] ends = tier == 2 ? SettingsStore.FAN_OUTER_BOUNDARIES : boundaries[tier];
         float angle = state.angleDegrees();
-        int zone = 0;
-        while (zone < ends.length && angle >= ends[zone]) zone++;
+        int zone = tier == 2 ? (angle < 0f ? 0 : 1) : SettingsStore.sideGestureFanZone(angle, ends);
         if (fanTier == tier && zone != fanZone) {
             int boundary = zone > fanZone ? fanZone : zone;
-            if (Math.abs(angle - ends[boundary]) < 3f) zone = fanZone;
+            if (Math.abs(angle - ends[boundary] / 10f) < 3f) zone = fanZone;
         }
         fanTier = tier;
         fanZone = zone;

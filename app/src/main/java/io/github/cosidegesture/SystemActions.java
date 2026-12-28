@@ -29,7 +29,6 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import java.util.ArrayList;
-import java.util.List;
 
 final class SystemActions {
     private static final String TAG = "CoSideGesture";
@@ -42,6 +41,10 @@ final class SystemActions {
     private Gesture previewGesture;
     private int previewY;
     private AlertDialog panel;
+    private Context popupContext;
+    private Context moduleContext;
+    private RecentTaskSwitcher.Popup taskSwitcher;
+    private AppLauncherPanel.Popup appLauncher;
     private boolean torch;
 
     SystemActions(ClassLoader loader) {
@@ -75,7 +78,7 @@ final class SystemActions {
                 if (previewGesture != gesture) hidePreview();
                 boolean add = preview == null;
                 if (!add && Math.abs(pos - previewY) < 12
-                        && preview.getText().equals(selection.action().label)) return;
+                        && preview.getText().equals(selection.label())) return;
                 if (add) {
                     previewWindows = context.getSystemService(WindowManager.class);
                     preview = new TextView(context);
@@ -87,7 +90,7 @@ final class SystemActions {
                     background.setCornerRadius(dp(context, 18));
                     preview.setBackground(background);
                 }
-                preview.setText(selection.action().label);
+                preview.setText(selection.label());
                 var params = new WindowManager.LayoutParams(-2, -2, TYPE_NAVIGATION_BAR_PANEL,
                         WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE | WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
                         PixelFormat.TRANSLUCENT);
@@ -120,7 +123,7 @@ final class SystemActions {
         previewGesture = null;
     }
 
-    void run(Context context, Gesture.Selection selection, boolean left) {
+    void run(Context context, Gesture.Selection selection, boolean left, float anchorY) {
         main.post(() -> {
             try {
                 switch (selection.action()) {
@@ -140,13 +143,27 @@ final class SystemActions {
                         Intent intent = targetIntent(context, selection);
                         if (intent != null) context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
                     }
-                    case APP_LAUNCHER -> apps(context, false, left);
-                    case FLOAT_LAUNCHER -> apps(context, true, left);
+                    case APP_LAUNCHER -> {
+                        preparePopupContext(context);
+                        if (appLauncher == null) {
+                            appLauncher = new AppLauncherPanel.Popup(context, moduleContext);
+                            appLauncher.prepare();
+                        }
+                        appLauncher.show(left, anchorY);
+                    }
+                    case FLOAT_LAUNCHER -> selectFloatingApp(context, left);
                     case FLOAT_CURRENT -> {
                         var task = currentTask(context);
                         if (task != null) startTask(task.taskId, true);
                     }
-                    case TASK_SWITCHER -> recentTasks(context, left);
+                    case TASK_SWITCHER -> {
+                        preparePopupContext(context);
+                        if (taskSwitcher == null) {
+                            taskSwitcher = new RecentTaskSwitcher.Popup(context, moduleContext);
+                            taskSwitcher.prepare();
+                        }
+                        taskSwitcher.show(left, anchorY);
+                    }
                     case QUICK_TOOLS -> quickTools(context, left);
                     case SYSTEM, NONE -> { }
                 }
@@ -154,6 +171,19 @@ final class SystemActions {
                 failure(context, error);
             }
         });
+    }
+
+    private void preparePopupContext(Context context)
+            throws android.content.pm.PackageManager.NameNotFoundException {
+        if (panel != null) panel.dismiss();
+        if (popupContext == context) return;
+        Context resources = context.createPackageContext("io.github.cosidegesture", 0);
+        if (taskSwitcher != null) taskSwitcher.release();
+        if (appLauncher != null) appLauncher.release();
+        taskSwitcher = null;
+        appLauncher = null;
+        popupContext = context;
+        moduleContext = resources;
     }
 
     private Object commandQueue() throws ReflectiveOperationException {
@@ -181,18 +211,19 @@ final class SystemActions {
         return (int) Reflect.call(task, "getActivityType") == 1 && task.taskId >= 0 ? task : null;
     }
 
-    private Object activityTaskService() throws ReflectiveOperationException {
+    static Object activityTaskService() throws ReflectiveOperationException {
         return Reflect.method(Class.forName("android.app.ActivityTaskManager"), "getService").invoke(null);
     }
 
-    private void startTask(int id, boolean floating) throws ReflectiveOperationException {
+    static void startTask(int id, boolean floating) throws ReflectiveOperationException {
         Object service = activityTaskService();
         Bundle options = floating ? floatOptions() : null;
-        Reflect.method(service.getClass(), "startActivityFromRecents", int.class, Bundle.class)
+        int result = (int) Reflect.method(service.getClass(), "startActivityFromRecents", int.class, Bundle.class)
                 .invoke(service, id, options);
+        if (result < 0) throw new IllegalStateException("Cannot open task " + id + ": " + result);
     }
 
-    private Bundle floatOptions() {
+    static Bundle floatOptions() {
         Bundle options = new Bundle();
         options.putInt("android:activity.mZoomLaunchFlags", 4);
         options.putInt("android.activity.windowingMode", 100);
@@ -200,18 +231,28 @@ final class SystemActions {
     }
 
     private Intent targetIntent(Context context, Gesture.Selection selection) {
-        String target = selection.target();
-        if (target.isBlank()) return null;
+        SideGestureTargetStore.Target target = selection.target();
+        if (target == null) return null;
         return switch (selection.action()) {
-            case OPEN_APP -> context.getPackageManager().getLaunchIntentForPackage(target);
+            case OPEN_APP -> context.getPackageManager().getLaunchIntentForPackage(target.value);
             case OPEN_ACTIVITY -> {
-                ComponentName component = ComponentName.unflattenFromString(target);
-                yield component == null ? null : new Intent().setComponent(component);
+                ComponentName component = ComponentName.unflattenFromString(target.value);
+                if (component == null) yield null;
+                Intent intent = new Intent().setComponent(component);
+                if (!target.action.isEmpty()) intent.setAction(target.action);
+                if (!target.dataUri.isEmpty()) intent.setData(Uri.parse(target.dataUri));
+                for (String line : target.extras.split("\\r?\\n")) {
+                    int separator = line.indexOf('=');
+                    if (separator <= 0) continue;
+                    String key = line.substring(0, separator).trim();
+                    if (!key.isEmpty()) intent.putExtra(key, line.substring(separator + 1).trim());
+                }
+                yield intent;
             }
-            case OPEN_LINK -> new Intent(Intent.ACTION_VIEW, Uri.parse(target));
+            case OPEN_LINK -> new Intent(Intent.ACTION_VIEW, Uri.parse(target.value));
             case INTENT_URI -> {
                 try {
-                    yield Intent.parseUri(target, Intent.URI_INTENT_SCHEME);
+                    yield Intent.parseUri(target.value, Intent.URI_INTENT_SCHEME);
                 } catch (java.net.URISyntaxException error) {
                     yield null;
                 }
@@ -220,48 +261,28 @@ final class SystemActions {
         };
     }
 
-    private void apps(Context context, boolean floating, boolean left) {
+    private void selectFloatingApp(Context context, boolean left) {
         var pm = context.getPackageManager();
         Intent launcher = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
         var choices = new ArrayList<>(pm.queryIntentActivities(launcher, 0));
         choices.sort(new ResolveInfo.DisplayNameComparator(pm));
         CharSequence[] labels = choices.stream().map(app -> app.loadLabel(pm)).toArray(CharSequence[]::new);
-        showPanel(context, floating ? "小窗选择" : "应用启动器", labels, left, index -> {
+        showPanel(context, "小窗选择", labels, left, index -> {
             var app = choices.get(index).activityInfo;
             Intent intent = new Intent(launcher).setClassName(app.packageName, app.name)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            if (floating) {
-                var zoomManager = Class.forName("com.oplus.zoomwindow.OplusZoomWindowManager");
-                Object zoom = Reflect.method(zoomManager, "getInstance").invoke(null);
-                Bundle options = floatOptions();
-                options.putInt("extra_window_mode", 100);
-                Reflect.method(zoomManager, "startZoomWindow", Intent.class, Bundle.class,
-                        int.class, String.class).invoke(zoom, intent, options, userId(), app.packageName);
-            } else {
-                context.startActivity(intent);
-            }
+            launchFloatingActivity(intent, userId(), app.packageName);
         });
     }
 
-    private void recentTasks(Context context, boolean left) throws ReflectiveOperationException {
-        Object service = activityTaskService();
-        Object results = Reflect.method(service.getClass(), "getRecentTasks",
-                int.class, int.class, int.class).invoke(service, 20, ActivityManager.RECENT_IGNORE_UNAVAILABLE, userId());
-        List<?> recent = (List<?>) Reflect.call(results, "getList");
-        List<Integer> ids = new ArrayList<>();
-        List<CharSequence> labels = new ArrayList<>();
-        var pm = context.getPackageManager();
-        for (Object item : recent) {
-            var task = (ActivityManager.RecentTaskInfo) item;
-            ComponentName component = task.baseActivity;
-            if (component == null || task.persistentId < 0) continue;
-            try {
-                labels.add(pm.getActivityInfo(component, 0).loadLabel(pm));
-                ids.add(task.persistentId);
-            } catch (android.content.pm.PackageManager.NameNotFoundException ignored) { }
-        }
-        showPanel(context, "任务切换器", labels.toArray(CharSequence[]::new), left,
-                index -> startTask(ids.get(index), false));
+    static void launchFloatingActivity(Intent intent, int userId, String packageName)
+            throws ReflectiveOperationException {
+        Class<?> zoomManager = Class.forName("com.oplus.zoomwindow.OplusZoomWindowManager");
+        Object zoom = Reflect.method(zoomManager, "getInstance").invoke(null);
+        Bundle options = floatOptions();
+        options.putInt("extra_window_mode", 100);
+        Reflect.method(zoomManager, "startZoomWindow", Intent.class, Bundle.class,
+                int.class, String.class).invoke(zoom, intent, options, userId, packageName);
     }
 
     private int userId() throws ReflectiveOperationException {
@@ -300,6 +321,8 @@ final class SystemActions {
 
     private void showPanel(Context context, String title, CharSequence[] entries, boolean left,
             PanelAction perform) {
+        RecentTaskSwitcher.dismissActivePopup();
+        AppLauncherPanel.dismissActivePopup();
         if (panel != null) panel.dismiss();
         panel = new AlertDialog.Builder(context)
                 .setTitle(title)

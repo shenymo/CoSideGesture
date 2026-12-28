@@ -1,0 +1,22 @@
+<resources>
+    <string name="hk_app_launcher_clear_search">清空搜索</string>
+    <string name="hk_app_launcher_enter_initials">请输入应用首字母</string>
+    <string name="hk_app_launcher_input_key">输入 %1$s</string>
+    <string name="hk_app_launcher_no_matches">未找到匹配应用</string>
+    <string name="hk_app_launcher_preparing">正在准备应用</string>
+    <string name="hk_app_launcher_release_floating">松手以小窗打开</string>
+    <string name="hk_app_launcher_search_hint">搜首字母 · 长按开小窗</string>
+    <string name="hk_cannot_open_floating_window">无法打开小窗</string>
+    <string name="hk_ts_app_locked_desc">已锁定应用</string>
+    <string name="hk_ts_close_all">全部关闭</string>
+    <string name="hk_ts_close_all_failed">全部任务关闭失败</string>
+    <string name="hk_ts_close_task">关闭任务</string>
+    <string name="hk_ts_close_task_failed">关闭任务失败</string>
+    <string name="hk_ts_locked">已锁定</string>
+    <string name="hk_ts_long_press_lock">长按锁定或解锁</string>
+    <string name="hk_ts_no_recent_tasks">没有最近任务</string>
+    <string name="hk_ts_open_floating">以小窗打开</string>
+    <string name="hk_ts_open_floating_app">以小窗打开%1$s</string>
+    <string name="hk_ts_unnamed_app">未命名应用</string>
+    <string name="hk_ws_cannot_open_app">无法打开应用</string>
+</resources>

@@ -171,7 +171,9 @@ public final class ColorOsModule extends XposedModule {
             lastAction.setInt(detector, MotionEvent.ACTION_UP);
             gesture.consumed = true;
             actions.clearPreview(gesture);
-            if (selection.action() != Settings.Action.NONE) actions.run(ui, selection, gesture.isLeft());
+            if (selection.action() != Settings.Action.NONE) {
+                actions.run(ui, selection, gesture.isLeft(), gesture.anchorY(event.getY()));
+            }
             return null;
         }
 

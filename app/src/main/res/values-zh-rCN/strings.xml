@@ -1,0 +1,14 @@
+<resources>
+    <string name="module_description">ColorOS 侧边手势增强</string>
+    <string name="coside_back">返回</string>
+    <string name="coside_enable">启用侧边手势</string>
+    <string name="coside_haptics">触觉反馈</string>
+    <string name="coside_connected">LSPosed 已连接</string>
+    <string name="coside_connect">在 LSPosed 启用 CoSideGesture 并勾选系统界面，然后重启系统界面。</string>
+    <string name="coside_restart_system_ui">重启系统界面</string>
+    <string name="coside_restart">重启</string>
+    <string name="coside_restart_requested">已请求重启系统界面</string>
+    <string name="coside_restart_failed">无法重启系统界面，请检查 CoSideGesture 的 Root 授权。</string>
+    <string name="coside_choose_app">选择应用</string>
+    <string name="coside_no_activity">没有可用的 Activity</string>
+</resources>

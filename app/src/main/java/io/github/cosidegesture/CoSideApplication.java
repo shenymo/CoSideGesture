@@ -23,6 +23,7 @@ public final class CoSideApplication extends Application {
     public void onCreate() {
         super.onCreate();
         local = getSharedPreferences(Settings.PREFS, MODE_PRIVATE);
+        Settings.migrate(local);
         local.registerOnSharedPreferenceChangeListener(sync);
         XposedServiceHelper.registerListener(new XposedServiceHelper.OnServiceListener() {
             @Override public void onServiceBind(XposedService connected) {
