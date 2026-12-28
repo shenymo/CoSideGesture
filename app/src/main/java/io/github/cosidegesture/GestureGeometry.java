@@ -5,6 +5,8 @@ import android.graphics.Path;
 /** Geometry shared by gesture recognition and both zone previews. */
 final class GestureGeometry {
     static final int HORIZONTAL = 0;
+    static final int UP = 1;
+    static final int DOWN = 2;
     private final float distance;
     private final float upAngleTan;
     private final float downAngleTan;
@@ -19,9 +21,9 @@ final class GestureGeometry {
     }
 
     public int direction(float dx, float dy) {
-        if (dx <= 0f) return 0;
+        if (dx <= 0f) return HORIZONTAL;
         float threshold = Math.max(minVertical, dx * (dy < 0f ? upAngleTan : downAngleTan));
-        return Math.abs(dy) < threshold ? 0 : dy < 0f ? 1 : 2;
+        return Math.abs(dy) < threshold ? HORIZONTAL : dy < 0f ? UP : DOWN;
     }
 
     public boolean ready(float dx, float dy) {

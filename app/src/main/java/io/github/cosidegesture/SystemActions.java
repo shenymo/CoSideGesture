@@ -6,9 +6,6 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ResolveInfo;
-import android.graphics.Color;
-import android.graphics.PixelFormat;
-import android.graphics.drawable.GradientDrawable;
 import android.hardware.camera2.CameraCharacteristics;
 import android.hardware.camera2.CameraManager;
 import android.media.AudioManager;
@@ -18,28 +15,19 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
 import android.os.SystemClock;
-import android.os.VibrationEffect;
-import android.os.Vibrator;
 import android.util.Log;
 import android.view.Gravity;
 import android.view.InputEvent;
 import android.view.KeyEvent;
-import android.view.WindowManager;
-import android.widget.TextView;
 import android.widget.Toast;
 
 import java.util.ArrayList;
 
 final class SystemActions {
     private static final String TAG = "CoSideGesture";
-    private static final int TYPE_NAVIGATION_BAR_PANEL = 2024;
     private static final int TYPE_STATUS_BAR_SUB_PANEL = 2017;
     private final ClassLoader loader;
     private final Handler main = new Handler(Looper.getMainLooper());
-    private TextView preview;
-    private WindowManager previewWindows;
-    private Gesture previewGesture;
-    private int previewY;
     private AlertDialog panel;
     private Context popupContext;
     private Context moduleContext;
@@ -60,67 +48,6 @@ final class SystemActions {
                 && (resolved.activityInfo.permission == null
                     || context.checkSelfPermission(resolved.activityInfo.permission)
                         == android.content.pm.PackageManager.PERMISSION_GRANTED);
-    }
-
-    void preview(Context context, Gesture gesture, Gesture.Selection selection, float y,
-            boolean show, boolean haptic) {
-        main.post(() -> {
-            try {
-                if (haptic) {
-                    Vibrator vibrator = context.getSystemService(Vibrator.class);
-                    vibrator.vibrate(VibrationEffect.createPredefined(VibrationEffect.EFFECT_TICK));
-                }
-                if (!show) {
-                    if (previewGesture == gesture) hidePreview();
-                    return;
-                }
-                int pos = (int) y;
-                if (previewGesture != gesture) hidePreview();
-                boolean add = preview == null;
-                if (!add && Math.abs(pos - previewY) < 12
-                        && preview.getText().equals(selection.label())) return;
-                if (add) {
-                    previewWindows = context.getSystemService(WindowManager.class);
-                    preview = new TextView(context);
-                    preview.setTextColor(Color.WHITE);
-                    preview.setTextSize(15);
-                    preview.setPadding(dp(context, 15), dp(context, 8), dp(context, 15), dp(context, 8));
-                    GradientDrawable background = new GradientDrawable();
-                    background.setColor(0xED253750);
-                    background.setCornerRadius(dp(context, 18));
-                    preview.setBackground(background);
-                }
-                preview.setText(selection.label());
-                var params = new WindowManager.LayoutParams(-2, -2, TYPE_NAVIGATION_BAR_PANEL,
-                        WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE | WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
-                        PixelFormat.TRANSLUCENT);
-                params.gravity = Gravity.TOP | (gesture.isLeft() ? Gravity.LEFT : Gravity.RIGHT);
-                params.x = dp(context, 28);
-                params.y = Math.max(0, pos - dp(context, 44));
-                params.setFitInsetsTypes(0);
-                params.setTitle(TAG);
-                if (add) previewWindows.addView(preview, params);
-                else previewWindows.updateViewLayout(preview, params);
-                previewGesture = gesture;
-                previewY = pos;
-            } catch (RuntimeException error) {
-                hidePreview();
-                Log.w(TAG, "Cannot update action preview", error);
-            }
-        });
-    }
-
-    void clearPreview(Gesture gesture) {
-        main.post(() -> {
-            if (previewGesture == gesture) hidePreview();
-        });
-    }
-
-    private void hidePreview() {
-        if (preview != null && preview.getParent() != null) previewWindows.removeViewImmediate(preview);
-        preview = null;
-        previewWindows = null;
-        previewGesture = null;
     }
 
     void run(Context context, Gesture.Selection selection, boolean left, float anchorY) {
@@ -346,9 +273,5 @@ final class SystemActions {
 
     private interface PanelAction {
         void select(int index) throws Exception;
-    }
-
-    private static int dp(Context context, int value) {
-        return Math.round(value * context.getResources().getDisplayMetrics().density);
     }
 }

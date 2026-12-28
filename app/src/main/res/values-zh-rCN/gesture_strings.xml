@@ -15,6 +15,9 @@
     <string name="card_side_gesture_trigger_on_release">松手后执行</string>
     <string name="card_swipe_preview_label_title">显示动作名称</string>
     <string name="card_swipe_preview_section_title">滑动提示</string>
+    <string name="card_back_anim_style_title">动画样式</string>
+    <string name="card_back_anim_ribbon">丝带动画</string>
+    <string name="card_back_anim_floating_arrow">悬浮返回箭头</string>
     <string name="core_action_cancel">取消</string>
     <string name="core_action_edit">编辑</string>
     <string name="core_action_save">保存</string>

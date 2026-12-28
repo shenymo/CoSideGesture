@@ -3,11 +3,13 @@ package io.github.cosidegesture;
 import android.app.KeyguardManager;
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.graphics.Canvas;
 import android.graphics.Point;
 import android.os.Handler;
 import android.util.Log;
 import android.view.InputDevice;
 import android.view.MotionEvent;
+import android.view.View;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -28,6 +30,7 @@ public final class ColorOsModule extends XposedModule {
             var edge = new EdgeHandler(param.getClassLoader(), getRemotePreferences(Settings.PREFS));
             hook(edge.motion).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                     .intercept(edge::onMotion);
+            edge.installAnimationHooks(param.getClassLoader());
             log(Log.INFO, TAG, "Installed ColorOS SideGestureDetector");
         } catch (ReflectiveOperationException | RuntimeException error) {
             log(Log.ERROR, TAG, "Cannot install ColorOS side gestures", error);
@@ -50,11 +53,13 @@ public final class ColorOsModule extends XposedModule {
         private final Method pilfer;
         private final Method resetInjection;
         private final Method eventDisplay;
+        private final Field thresholdCrossed;
         private final Field lastAction;
         private final Field misTouchUpEvent;
         private final SharedPreferences prefs;
         private final Map<Object, Gesture> gestures = new WeakHashMap<>();
         private final SystemActions actions;
+        private final SideSwipeFeedback feedback = new SideSwipeFeedback();
 
         EdgeHandler(ClassLoader loader, SharedPreferences prefs) throws ReflectiveOperationException {
             this.prefs = prefs;
@@ -67,6 +72,7 @@ public final class ColorOsModule extends XposedModule {
             displayId = Reflect.field(detector, "mDisplayId");
             side = Reflect.field(detector, "mIsOnLeftEdge");
             allowed = Reflect.field(detector, "mAllowGesture");
+            thresholdCrossed = Reflect.field(detector, "mThresholdCrossed");
             displaySize = Reflect.field(detector, "mDisplaySize");
             configuration = Reflect.field(detector, "mSideGestureConfiguration");
             bottomHeight = Reflect.method(configuration.getType(), "getBottomGestureAreaHeight");
@@ -84,6 +90,26 @@ public final class ColorOsModule extends XposedModule {
             actions = new SystemActions(loader);
         }
 
+        private void installAnimationHooks(ClassLoader loader) {
+            try {
+                Class<?> navView = Class.forName(
+                        "com.oplus.systemui.navigationbar.gesture.sidegesture.view.SideGestureNavView",
+                        false, loader);
+                Field position = Reflect.field(navView, "position");
+                hook(Reflect.method(navView, "onDraw", Canvas.class))
+                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept(chain -> {
+                            View view = (View) chain.getThisObject();
+                            var display = view.getDisplay();
+                            if (display != null && display.getDisplayId() == 0
+                                    && feedback.replacesNative(position.getInt(view))) return null;
+                            return chain.proceed();
+                        });
+            } catch (ReflectiveOperationException | RuntimeException error) {
+                log(Log.WARN, TAG, "Cannot replace ColorOS swipe animation", error);
+            }
+        }
+
         private Object onMotion(Chain chain) throws Throwable {
             Object detector = chain.getThisObject();
             MotionEvent event = (MotionEvent) chain.getArg(0);
@@ -94,7 +120,7 @@ public final class ColorOsModule extends XposedModule {
             Context ui = (Context) context.get(detector);
             if (kind == MotionEvent.ACTION_DOWN) {
                 Gesture previous = gestures.remove(detector);
-                if (previous != null) actions.clearPreview(previous);
+                if (previous != null) feedback.finish(previous, false);
                 Object result = chain.proceed();
                 if (event.getActionMasked() == MotionEvent.ACTION_DOWN
                         && event.getPointerCount() == 1
@@ -108,11 +134,12 @@ public final class ColorOsModule extends XposedModule {
                     boolean corner = prefs.getBoolean(Settings.CORNERS, false)
                             && event.getY() >= height - Math.max(bottom, 50 * density) - 96 * density;
                     boolean left = side.getBoolean(detector);
-                    Gesture gesture = new Gesture(prefs, event, density, left, corner);
+                    Gesture gesture = new Gesture(ui, prefs, event, left, corner);
                     if (corner && !gesture.hasBindings()) {
-                        gesture = new Gesture(prefs, event, density, left, false);
+                        gesture = new Gesture(ui, prefs, event, left, false);
                     }
-                    if (gesture.hasBindings()) gestures.put(detector, gesture);
+                    gestures.put(detector, gesture);
+                    feedback.begin(gesture);
                 }
                 return result;
             }
@@ -125,7 +152,7 @@ public final class ColorOsModule extends XposedModule {
             if (kind == MotionEvent.ACTION_CANCEL || kind == MotionEvent.ACTION_POINTER_DOWN
                     || !accepts(detector) || !prefs.getBoolean(Settings.ENABLED, false)) {
                 gestures.remove(detector);
-                actions.clearPreview(gesture);
+                feedback.finish(gesture, false);
                 return chain.proceed();
             }
             if (kind != MotionEvent.ACTION_MOVE && kind != MotionEvent.ACTION_UP) return chain.proceed();
@@ -139,25 +166,36 @@ public final class ColorOsModule extends XposedModule {
                 gesture.preview = selection;
             }
             boolean canClaim = custom && gesture.actionReady;
-            if (terminal || (changed && (!canClaim || selection.action() == Settings.Action.NONE))) {
-                actions.clearPreview(gesture);
+            boolean hasAction = canClaim && selection.action() != Settings.Action.NONE;
+            String label = !terminal && hasAction && prefs.getBoolean(Settings.PREVIEW, true)
+                    ? selection.label() : null;
+            feedback.move(ui, gesture, selection, label,
+                    !terminal && hasAction && changed && prefs.getBoolean(Settings.HAPTIC, true),
+                    event.getEventTime(), terminal);
+            if (!canClaim || (!terminal && gesture.atReleaseOnly())) {
+                boolean nativeRelease = terminal && selection != null
+                        && thresholdCrossed.getBoolean(detector);
+                Object result = chain.proceed();
+                if (terminal || !accepts(detector)) {
+                    gestures.remove(detector);
+                    feedback.finish(gesture, nativeRelease);
+                }
+                return result;
             }
-            else if (canClaim && selection.action() != Settings.Action.NONE) {
-                actions.preview(ui, gesture, selection, event.getY(),
-                        prefs.getBoolean(Settings.PREVIEW, true),
-                        changed && prefs.getBoolean(Settings.HAPTIC, true));
-            }
-            if (!canClaim || (!terminal && gesture.atReleaseOnly())) return chain.proceed();
 
             Map<?, ?> handlers = (Map<?, ?>) chain.getArg(1);
             Object handler = handlers.get(0);
-            if (handler == null) return chain.proceed();
+            if (handler == null) {
+                if (terminal) feedback.finish(gesture, false);
+                return chain.proceed();
+            }
             try {
                 if (!terminal) pilfer.invoke(inputMonitor.get(monitorCompat.get(handler)));
                 resetInjection.invoke(detector);
                 misTouchUpEvent.setBoolean(detector, false);
             } catch (ReflectiveOperationException error) {
                 log(Log.WARN, TAG, "Cannot claim side gesture", error);
+                if (terminal) feedback.finish(gesture, false);
                 return chain.proceed();
             }
             Handler nativeMain = (Handler) mainHandler.get(detector);
@@ -166,12 +204,12 @@ public final class ColorOsModule extends XposedModule {
                 cancel.setAction(MotionEvent.ACTION_CANCEL);
                 chain.proceed(new Object[]{cancel, handlers});
             } finally {
+                feedback.finish(gesture, hasAction);
                 if (!nativeMain.post(cancel::recycle)) cancel.recycle();
             }
             lastAction.setInt(detector, MotionEvent.ACTION_UP);
             gesture.consumed = true;
-            actions.clearPreview(gesture);
-            if (selection.action() != Settings.Action.NONE) {
+            if (hasAction) {
                 actions.run(ui, selection, gesture.isLeft(), gesture.anchorY(event.getY()));
             }
             return null;

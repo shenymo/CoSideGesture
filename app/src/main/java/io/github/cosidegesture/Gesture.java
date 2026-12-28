@@ -1,7 +1,9 @@
 package io.github.cosidegesture;
 
+import android.content.Context;
 import android.content.SharedPreferences;
 import android.view.MotionEvent;
+import android.view.ViewConfiguration;
 
 final class Gesture {
     private final GestureState state = new GestureState();
@@ -14,11 +16,15 @@ final class Gesture {
     private final float nearDistance;
     private final float middleDistance;
     private final float farDistance;
+    private final float upAngle;
+    private final float downAngle;
     private final int[][] boundaries = new int[2][];
     private final Selection[][] selections = new Selection[3][];
     private int fanTier = -1;
     private int fanZone = -1;
     final long downTime;
+    final int touchSlop;
+    final boolean floatingArrow;
     private final float startY;
     Selection preview;
     boolean consumed;
@@ -27,10 +33,12 @@ final class Gesture {
     static final class Selection {
         private final Settings.Action action;
         private final SideGestureTargetStore.Target target;
+        private final int tier;
 
-        Selection(Settings.Action action, SideGestureTargetStore.Target target) {
+        Selection(Settings.Action action, SideGestureTargetStore.Target target, int tier) {
             this.action = action;
             this.target = target;
+            this.tier = tier;
         }
 
         Settings.Action action() {
@@ -41,14 +49,21 @@ final class Gesture {
             return target;
         }
 
+        int tier() {
+            return tier;
+        }
+
         String label() {
             return target != null && !target.customName.isEmpty() ? target.customName : action.label;
         }
     }
 
-    Gesture(SharedPreferences prefs, MotionEvent down, float density, boolean left, boolean corner) {
+    Gesture(Context context, SharedPreferences prefs, MotionEvent down, boolean left, boolean corner) {
         this.left = left;
         this.corner = corner;
+        float density = context.getResources().getDisplayMetrics().density;
+        touchSlop = ViewConfiguration.get(context).getScaledTouchSlop();
+        floatingArrow = prefs.getInt(Settings.ANIMATION, Settings.FLOATING_ARROW) != Settings.RIBBON;
         downTime = down.getDownTime();
         startY = down.getY();
         fan = !corner && prefs.getBoolean(Settings.FAN, false);
@@ -60,13 +75,13 @@ final class Gesture {
         middleDistance = split ? distances[1] * density : Float.POSITIVE_INFINITY;
         farDistance = fan ? middleDistance + prefs.getInt(Settings.FAN_OUTER, 80) * density
                 : far ? distances[2] * density : Float.POSITIVE_INFINITY;
-        float up = prefs.getInt(SettingsStore.KEY_ASSISTANT_GESTURE_UP_ANGLE,
+        upAngle = prefs.getInt(SettingsStore.KEY_ASSISTANT_GESTURE_UP_ANGLE,
                 prefs.getInt(Settings.UP_ANGLE, 24) * 10) / 10f;
-        float downAngle = prefs.getInt(SettingsStore.KEY_ASSISTANT_GESTURE_DOWN_ANGLE,
+        downAngle = prefs.getInt(SettingsStore.KEY_ASSISTANT_GESTURE_DOWN_ANGLE,
                 prefs.getInt(Settings.DOWN_ANGLE, 24) * 10) / 10f;
         float minimumVertical = prefs.getInt(SettingsStore.KEY_ASSISTANT_GESTURE_MIN_VERTICAL_DP, 24);
         state.begin(down.getX(), down.getY(), nearDistance, 12 * density, left,
-                up, downAngle, minimumVertical * density);
+                upAngle, downAngle, minimumVertical * density);
         int[][] actions = corner ? SettingsStore.readCornerGestureActions(prefs, true)
                 : fan ? SettingsStore.readSideGestureFanActions(prefs)
                 : SettingsStore.readSideGestureActions(prefs, true);
@@ -93,7 +108,7 @@ final class Gesture {
                     }
                 }
                 selections[tier][zone] = new Selection(
-                        Settings.Action.fromId(target == null ? id : target.type), target);
+                        Settings.Action.fromId(target == null ? id : target.type), target, tier);
             }
         }
     }
@@ -109,6 +124,27 @@ final class Gesture {
 
     float anchorY(float endY) {
         return (startY + endY) / 2f;
+    }
+
+    float startY() {
+        return startY;
+    }
+
+    float inwardDistance() {
+        return state.isTracking() ? state.inwardDistance() : 0f;
+    }
+
+    float verticalDelta() {
+        return state.verticalDelta();
+    }
+
+    float arrowAngle() {
+        if (fan || corner) return state.angleDegrees();
+        return switch (state.direction()) {
+            case GestureGeometry.UP -> -upAngle;
+            case GestureGeometry.DOWN -> downAngle;
+            default -> 0f;
+        };
     }
 
     boolean atReleaseOnly() {

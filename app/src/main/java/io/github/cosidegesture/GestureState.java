@@ -44,5 +44,7 @@ final class GestureState {
     float travelDistance() { return (float) Math.hypot(dx, dy); }
     float angleDegrees() { return (float) Math.toDegrees(Math.atan2(dy, dx)); }
 
+    boolean isTracking() { return tracking; }
+
     void cancel() { tracking = false; }
 }

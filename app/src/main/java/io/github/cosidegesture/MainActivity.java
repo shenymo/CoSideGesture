@@ -158,6 +158,14 @@ public final class MainActivity extends AppCompatActivity {
         addSection(page, R.string.card_corner_gesture_section_title, corners);
 
         LinearLayout preview = column();
+        int animation = prefs.getInt(Settings.ANIMATION, Settings.FLOATING_ARROW);
+        int[] animations = {R.string.card_back_anim_ribbon, R.string.card_back_anim_floating_arrow};
+        int selectedAnimation = animation == Settings.RIBBON ? Settings.RIBBON : Settings.FLOATING_ARROW;
+        addChoice(preview, R.string.card_back_anim_style_title, animations[selectedAnimation],
+                animations, selectedAnimation, index -> {
+                    prefs.edit().putInt(Settings.ANIMATION, index).apply();
+                    render(false);
+                });
         addSwitch(preview, R.string.card_swipe_preview_label_title, Settings.PREVIEW, true, null);
         addSwitch(preview, R.string.coside_haptics, Settings.HAPTIC, true, null);
         addSection(page, R.string.card_swipe_preview_section_title, preview);

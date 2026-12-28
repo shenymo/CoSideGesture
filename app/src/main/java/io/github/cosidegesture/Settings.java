@@ -13,6 +13,9 @@ final class Settings {
     static final String CORNER_SPLIT = "corner_split";
     static final String CORNER_FAR = "corner_far_enabled";
     static final String PREVIEW = "preview";
+    static final String ANIMATION = "side_back_animation_style";
+    static final int RIBBON = 0;
+    static final int FLOATING_ARROW = 1;
     static final String HAPTIC = "haptic";
     static final String RELEASE = "release";
 
