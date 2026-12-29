@@ -3,6 +3,7 @@ package io.github.cosidegesture;
 import android.app.ActivityManager;
 import android.app.ActivityOptions;
 import android.app.AlertDialog;
+import android.app.TaskInfo;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
@@ -175,6 +176,15 @@ final class SystemActions {
 
     static void launchMainActivity(Context context, ComponentName component, UserHandle user)
             throws ReflectiveOperationException {
+        try {
+            int existingTaskId = findExistingTaskId(context, component, user);
+            if (existingTaskId >= 0) {
+                startTask(existingTaskId, false);
+                return;
+            }
+        } catch (ReflectiveOperationException | RuntimeException error) {
+            Log.w(TAG, "startTask fallback failed for " + component, error);
+        }
         Bundle options = launchOptions();
         LauncherApps launcherApps = context.getSystemService(LauncherApps.class);
         if (launcherApps != null) {
@@ -198,6 +208,58 @@ final class SystemActions {
                         .invoke(context, intent, user);
             }
         }
+    }
+
+    private static int findExistingTaskId(Context context, ComponentName component, UserHandle user)
+            throws ReflectiveOperationException {
+        int targetUserId = (int) Reflect.call(user, "getIdentifier");
+        Object service = activityTaskService();
+        var userIdField = Reflect.field(TaskInfo.class, "userId");
+        var displayIdField = Reflect.field(TaskInfo.class, "displayId");
+        var activityTypeMethod = Reflect.method(TaskInfo.class, "getActivityType");
+        var getRecentTasks = Reflect.method(service.getClass(), "getRecentTasks",
+                int.class, int.class, int.class);
+        String targetPkg = component.getPackageName();
+        int fallbackTaskId = -1;
+
+        Object slice = getRecentTasks.invoke(service, 32,
+                ActivityManager.RECENT_IGNORE_UNAVAILABLE, targetUserId);
+        for (Object value : (java.util.List<?>) Reflect.call(slice, "getList")) {
+            ActivityManager.RecentTaskInfo info = (ActivityManager.RecentTaskInfo) value;
+            int id = info.persistentId >= 0 ? info.persistentId : info.taskId;
+            if (id < 0 || displayIdField.getInt(info) != 0
+                    || userIdField.getInt(info) != targetUserId
+                    || (int) activityTypeMethod.invoke(info) != 1) {
+                continue;
+            }
+            int match = matchTaskComponent(info, component, targetPkg);
+            if (match == 2) return id;
+            if (match == 1 && fallbackTaskId < 0) fallbackTaskId = id;
+        }
+
+        ActivityManager am = context.getSystemService(ActivityManager.class);
+        if (am != null) {
+            for (ActivityManager.RunningTaskInfo info : am.getRunningTasks(32)) {
+                if (info.taskId < 0 || displayIdField.getInt(info) != 0
+                        || userIdField.getInt(info) != targetUserId
+                        || (int) activityTypeMethod.invoke(info) != 1) {
+                    continue;
+                }
+                int match = matchTaskComponent(info, component, targetPkg);
+                if (match == 2) return info.taskId;
+                if (match == 1 && fallbackTaskId < 0) fallbackTaskId = info.taskId;
+            }
+        }
+        return fallbackTaskId;
+    }
+
+    private static int matchTaskComponent(TaskInfo info, ComponentName target, String targetPkg) {
+        ComponentName base = info.baseIntent != null ? info.baseIntent.getComponent() : null;
+        if (target.equals(base) || target.equals(info.baseActivity)) return 2;
+        if (base != null && targetPkg.equals(base.getPackageName())) return 1;
+        if (info.baseActivity != null && targetPkg.equals(info.baseActivity.getPackageName())) return 1;
+        if (info.topActivity != null && targetPkg.equals(info.topActivity.getPackageName())) return 1;
+        return 0;
     }
 
     static Object activityTaskService() throws ReflectiveOperationException {
