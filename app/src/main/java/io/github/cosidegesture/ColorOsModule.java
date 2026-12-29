@@ -13,6 +13,8 @@ import android.view.View;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 import java.util.WeakHashMap;
 
@@ -57,6 +59,8 @@ public final class ColorOsModule extends XposedModule {
         private final Method setBatchingEnabled;
         private final Method resetInjection;
         private final Method eventDisplay;
+        private final Method injectorInstance;
+        private final Method injectAllEvent;
         private final Field thresholdCrossed;
         private final Field lastAction;
         private final Field misTouchUpEvent;
@@ -95,6 +99,18 @@ public final class ColorOsModule extends XposedModule {
             inputMonitor = Reflect.field(monitorCompat.getType(), "mInputMonitor");
             pilfer = Reflect.method(inputMonitor.getType(), "pilferPointers");
             setBatchingEnabled = Reflect.method(displayHandler, "setBatchingEnabled", boolean.class);
+            Method injInst = null;
+            Method injAll = null;
+            try {
+                Class<?> injector = Class.forName(
+                        "com.oplus.systemui.navigationbar.gesture.OplusInputInjector",
+                        false, loader);
+                injInst = Reflect.method(injector, "getInstance");
+                injAll = Reflect.method(injector, "injectAllEvent",
+                        MotionEvent.class, MotionEvent.class, List.class);
+            } catch (ReflectiveOperationException ignored) { }
+            injectorInstance = injInst;
+            injectAllEvent = injAll;
             actions = new SystemActions(loader);
         }
 
@@ -137,7 +153,15 @@ public final class ColorOsModule extends XposedModule {
             if (gesture.consumed) return null;
             if (kind == MotionEvent.ACTION_CANCEL || kind == MotionEvent.ACTION_POINTER_DOWN
                     || !prefs.getBoolean(Settings.ENABLED, false)) {
+                if (gesture.isCorner()) {
+                    log(Log.INFO, TAG, "corner CANCEL kind=" + kind
+                            + " pilfered=" + gesture.pilfered
+                            + " tracking=" + gesture.isTracking()
+                            + " dx=" + gesture.inwardDistance()
+                            + " dy=" + gesture.verticalDelta());
+                }
                 feedback.finish(gesture, false);
+                gesture.recycle();
                 if (gesture.standalone) {
                     gesture.consumed = true;
                     return null;
@@ -175,7 +199,23 @@ public final class ColorOsModule extends XposedModule {
                 }
                 if (terminal || (commit && gesture.pilfered)) {
                     boolean claimed = !gesture.isCorner() || gesture.pilfered;
-                    finish(ui, gesture, selection, claimed && commit && hasAction, event.getY());
+                    boolean trigger = claimed && commit && hasAction;
+                    if (gesture.isCorner()) {
+                        log(Log.INFO, TAG, "corner END kind=" + kind
+                                + " pilfered=" + gesture.pilfered
+                                + " tracking=" + gesture.isTracking()
+                                + " dx=" + gesture.inwardDistance()
+                                + " dy=" + gesture.verticalDelta()
+                                + " sel=" + (selection == null ? "null" : selection.action())
+                                + " ready=" + gesture.actionReady
+                                + " trigger=" + trigger);
+                    }
+                    if (!trigger && terminal && kind == MotionEvent.ACTION_UP
+                            && !gesture.isCorner() && !gesture.pilfered
+                            && gesture.downEvent != null) {
+                        injectTap(gesture.downEvent, event);
+                    }
+                    finish(ui, gesture, selection, trigger, event.getY());
                 }
                 return null;
             }
@@ -218,8 +258,12 @@ public final class ColorOsModule extends XposedModule {
 
         private Object onDown(Chain chain, Object detector, Context ui, MotionEvent event)
                 throws Throwable {
+            if (event.getEventTime() - event.getDownTime() == 1L) return chain.proceed();
             Gesture previous = gestures.remove(detector);
-            if (previous != null) feedback.finish(previous, false);
+            if (previous != null) {
+                feedback.finish(previous, false);
+                previous.recycle();
+            }
             if (event.getPointerCount() != 1 || !event.isFromSource(InputDevice.SOURCE_TOUCHSCREEN)
                     || !prefs.getBoolean(Settings.ENABLED, false)) return chain.proceed();
 
@@ -253,28 +297,52 @@ public final class ColorOsModule extends XposedModule {
                 if (gesture.hasBindings()) {
                     setBatchingEnabled.invoke(handler, false);
                     if (y >= bottomGestureTop) gesture.pilfered = pilfer(chain);
+                    log(Log.INFO, TAG, "corner DOWN x=" + x + " y=" + y
+                            + " bottomTop=" + bottomGestureTop
+                            + " left=" + cornerLeft
+                            + " pilfered=" + gesture.pilfered);
                     begin(detector, gesture);
                     return null;
                 }
             }
             if (!edge) return chain.proceed();
             boolean home = SystemActions.isHomeForeground(ui);
-            if (home && !prefs.getBoolean(Settings.HOME_GESTURES, false)) return chain.proceed();
+            boolean homeEnabled = prefs.getBoolean(Settings.HOME_GESTURES, false);
+            if (home && !homeEnabled) return chain.proceed();
             boolean homeEdge = home && y > statusBarHeight.getInt(detector)
                     && y < bottomGestureTop && handler != null;
+            if (homeEdge) {
+                Gesture gesture = new Gesture(ui, prefs, event, left, false, true);
+                if (gesture.hasBindings()) {
+                    setBatchingEnabled.invoke(handler, false);
+                    gesture.downEvent = MotionEvent.obtain(event);
+                    log(Log.INFO, TAG, "homeEdge DOWN x=" + x + " y=" + y + " left=" + left);
+                    begin(detector, gesture);
+                    return null;
+                }
+            }
             Object result = chain.proceed();
             if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
                 if (accepts(detector)) {
                     begin(detector, new Gesture(ui, prefs, event, side.getBoolean(detector), false, false));
-                } else if (homeEdge) {
-                    Gesture gesture = new Gesture(ui, prefs, event, left, false, true);
-                    if (gesture.hasBindings()) {
-                        setBatchingEnabled.invoke(handler, false);
-                        begin(detector, gesture);
-                    }
+                } else if (home) {
+                    log(Log.INFO, TAG, "homeEdge SKIPPED x=" + x + " y=" + y
+                            + " homeEdge=" + homeEdge + " handler=" + (handler != null));
                 }
             }
             return result;
+        }
+
+        private void injectTap(MotionEvent down, MotionEvent up) {
+            if (injectorInstance == null || injectAllEvent == null) return;
+            try {
+                Object injector = injectorInstance.invoke(null);
+                if (injector != null) {
+                    injectAllEvent.invoke(injector, down, up, Collections.emptyList());
+                }
+            } catch (ReflectiveOperationException | RuntimeException error) {
+                log(Log.WARN, TAG, "Cannot forward home edge tap", error);
+            }
         }
 
         private void begin(Object detector, Gesture gesture) {
@@ -297,6 +365,7 @@ public final class ColorOsModule extends XposedModule {
         private void finish(Context ui, Gesture gesture, Gesture.Selection selection, boolean hasAction,
                 float y) {
             gesture.consumed = true;
+            gesture.recycle();
             feedback.finish(gesture, hasAction);
             if (hasAction) {
                 actions.run(ui, selection, gesture.isLeft(), gesture.anchorY(y));

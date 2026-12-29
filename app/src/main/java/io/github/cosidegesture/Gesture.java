@@ -31,6 +31,18 @@ final class Gesture {
     boolean consumed;
     boolean actionReady;
     boolean pilfered;
+    MotionEvent downEvent;
+
+    void recycle() {
+        if (downEvent != null) {
+            downEvent.recycle();
+            downEvent = null;
+        }
+    }
+
+    boolean isTracking() {
+        return state.isTracking();
+    }
 
     static final class Selection {
         private final Settings.Action action;
