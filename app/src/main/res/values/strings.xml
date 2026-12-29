@@ -11,11 +11,15 @@
     <string name="coside_corner_dimensions">%1$d × %2$d dp</string>
     <string name="coside_haptics">Haptic feedback</string>
     <string name="coside_connected">LSPosed connected</string>
-    <string name="coside_connect">Enable CoSideGesture for System UI in LSPosed, then restart System UI.</string>
+    <string name="coside_connect">Enable CoSideGesture for System UI and Launcher in LSPosed, then restart them.</string>
     <string name="coside_restart_system_ui">Restart System UI</string>
+    <string name="coside_restart_launcher">Restart Launcher</string>
+    <string name="coside_restart_both">Restart System UI &amp; Launcher</string>
     <string name="coside_restart">Restart</string>
     <string name="coside_restart_requested">System UI restart requested</string>
-    <string name="coside_restart_failed">Could not restart System UI. Check root access for CoSideGesture.</string>
+    <string name="coside_restart_launcher_requested">Launcher restart requested</string>
+    <string name="coside_restart_both_requested">System UI &amp; Launcher restart requested</string>
+    <string name="coside_restart_failed">Could not restart. Check root access for CoSideGesture.</string>
     <string name="coside_choose_app">Choose an app</string>
     <string name="coside_no_activity">No available activities</string>
 </resources>

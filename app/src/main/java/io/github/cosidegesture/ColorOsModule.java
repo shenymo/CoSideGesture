@@ -5,11 +5,14 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.graphics.Canvas;
 import android.graphics.Point;
+import android.graphics.Rect;
 import android.os.Handler;
 import android.util.Log;
 import android.view.InputDevice;
+import android.view.InputEvent;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.WindowManager;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -23,19 +26,128 @@ import io.github.libxposed.api.XposedModule;
 
 public final class ColorOsModule extends XposedModule {
     private static final String SYSTEM_UI = "com.android.systemui";
+    private static final String LAUNCHER = "com.android.launcher";
     private static final String TAG = "CoSideGesture";
 
     @Override
     public void onPackageReady(PackageReadyParam param) {
-        if (!param.isFirstPackage() || !SYSTEM_UI.equals(param.getPackageName())) return;
-        try {
-            var edge = new EdgeHandler(param.getClassLoader(), getRemotePreferences(Settings.PREFS));
-            hook(edge.motion).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-                    .intercept(edge::onMotion);
-            edge.installAnimationHooks(param.getClassLoader());
-            log(Log.INFO, TAG, "Installed ColorOS SideGestureDetector");
-        } catch (ReflectiveOperationException | RuntimeException error) {
-            log(Log.ERROR, TAG, "Cannot install ColorOS side gestures", error);
+        if (!param.isFirstPackage()) return;
+        String pkg = param.getPackageName();
+        if (SYSTEM_UI.equals(pkg)) {
+            try {
+                var edge = new EdgeHandler(param.getClassLoader(), getRemotePreferences(Settings.PREFS));
+                hook(edge.motion).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept(edge::onMotion);
+                edge.installAnimationHooks(param.getClassLoader());
+                log(Log.INFO, TAG, "Installed ColorOS SideGestureDetector");
+            } catch (ReflectiveOperationException | RuntimeException error) {
+                log(Log.ERROR, TAG, "Cannot install ColorOS side gestures", error);
+            }
+        } else if (LAUNCHER.equals(pkg)) {
+            SharedPreferences prefs = getRemotePreferences(Settings.PREFS);
+            if (!prefs.getBoolean(Settings.ENABLED, false)
+                    || !prefs.getBoolean(Settings.CORNERS, false)) {
+                return;
+            }
+            try {
+                var launcher = new LauncherCornerHandler(param.getClassLoader(), prefs);
+                hook(launcher.onInputEvent).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept(launcher::onInput);
+                log(Log.INFO, TAG, "Installed ColorOS Launcher corner guard");
+            } catch (ReflectiveOperationException | RuntimeException error) {
+                log(Log.WARN, TAG, "Cannot install Launcher corner guard", error);
+            }
+        }
+    }
+
+    static boolean isCornerTouch(SharedPreferences prefs, float x, float y,
+            int width, int height, float density, float bottomGestureTop) {
+        if (!prefs.getBoolean(Settings.CORNERS, false)) return false;
+        boolean cornerLeft = x < width / 2f;
+        float cornerWidth = prefs.getInt(Settings.CORNER_WIDTH, Settings.DEFAULT_CORNER_WIDTH) * density;
+        float cornerHeight = prefs.getInt(Settings.CORNER_HEIGHT, Settings.DEFAULT_CORNER_HEIGHT) * density;
+        float edgeDist = cornerLeft ? x : width - x;
+        float cornerBottomWidth = Math.max(cornerWidth, Math.min(cornerHeight, width * 0.25f));
+        return (y >= height - cornerHeight && edgeDist < cornerWidth)
+                || (y >= bottomGestureTop && edgeDist < cornerBottomWidth);
+    }
+
+    private static boolean hasCornerBindings(SharedPreferences prefs, boolean left) {
+        boolean split = prefs.getBoolean(Settings.CORNER_SPLIT, false);
+        boolean far = split && prefs.getBoolean(Settings.CORNER_FAR, false);
+        int tierCount = far ? 3 : split ? 2 : 1;
+        int[][] actions = SettingsStore.readCornerGestureActions(prefs, true);
+        int side = left ? 0 : 1;
+        for (int tier = 0; tier < tierCount; tier++) {
+            if (Settings.Action.fromId(actions[tier][side]) != Settings.Action.SYSTEM) return true;
+        }
+        return false;
+    }
+
+    private final class LauncherCornerHandler {
+        final Method onInputEvent;
+        private final SharedPreferences prefs;
+        private final Method eventDisplay;
+        private long suppressedDownTime = -1L;
+
+        LauncherCornerHandler(ClassLoader loader, SharedPreferences prefs) throws ReflectiveOperationException {
+            this.prefs = prefs;
+            this.eventDisplay = Reflect.method(MotionEvent.class, "getDisplayId");
+            Class<?> tis = Class.forName(
+                    "com.android.quickstep.OplusBaseTouchInteractionService", false, loader);
+            Method found = null;
+            for (Method method : tis.getDeclaredMethods()) {
+                Class<?>[] types = method.getParameterTypes();
+                if (types.length == 1 && types[0] == InputEvent.class) {
+                    method.setAccessible(true);
+                    found = method;
+                    break;
+                }
+            }
+            if (found == null) {
+                throw new NoSuchMethodException("OplusBaseTouchInteractionService(InputEvent)");
+            }
+            onInputEvent = found;
+        }
+
+        private Object onInput(Chain chain) throws Throwable {
+            Object raw = chain.getArg(0);
+            if (!(raw instanceof MotionEvent event)) return chain.proceed();
+            int kind = event.getActionMasked();
+            if (kind == MotionEvent.ACTION_DOWN) {
+                suppressedDownTime = -1L;
+                if (!prefs.getBoolean(Settings.ENABLED, false)
+                        || !prefs.getBoolean(Settings.CORNERS, false)
+                        || event.getPointerCount() != 1
+                        || !event.isFromSource(InputDevice.SOURCE_TOUCHSCREEN)
+                        || (int) eventDisplay.invoke(event) != 0) {
+                    return chain.proceed();
+                }
+                Context service = (Context) chain.getThisObject();
+                WindowManager wm = service.getSystemService(WindowManager.class);
+                if (wm == null) return chain.proceed();
+                Rect bounds = wm.getMaximumWindowMetrics().getBounds();
+                int width = bounds.width();
+                int height = bounds.height();
+                float density = service.getResources().getDisplayMetrics().density;
+                float x = event.getX();
+                float y = event.getY();
+                float bottomGestureTop = height - 50f * density;
+                if (isCornerTouch(prefs, x, y, width, height, density, bottomGestureTop)
+                        && hasCornerBindings(prefs, x < width / 2f)
+                        && !service.getSystemService(KeyguardManager.class).isKeyguardLocked()) {
+                    suppressedDownTime = event.getDownTime();
+                    return null;
+                }
+                return chain.proceed();
+            }
+            if (suppressedDownTime >= 0L && event.getDownTime() == suppressedDownTime) {
+                if (kind == MotionEvent.ACTION_UP || kind == MotionEvent.ACTION_CANCEL) {
+                    suppressedDownTime = -1L;
+                }
+                return null;
+            }
+            return chain.proceed();
         }
     }
 
@@ -153,13 +265,6 @@ public final class ColorOsModule extends XposedModule {
             if (gesture.consumed) return null;
             if (kind == MotionEvent.ACTION_CANCEL || kind == MotionEvent.ACTION_POINTER_DOWN
                     || !prefs.getBoolean(Settings.ENABLED, false)) {
-                if (gesture.isCorner()) {
-                    log(Log.INFO, TAG, "corner CANCEL kind=" + kind
-                            + " pilfered=" + gesture.pilfered
-                            + " tracking=" + gesture.isTracking()
-                            + " dx=" + gesture.inwardDistance()
-                            + " dy=" + gesture.verticalDelta());
-                }
                 feedback.finish(gesture, false);
                 gesture.recycle();
                 if (gesture.standalone) {
@@ -200,16 +305,6 @@ public final class ColorOsModule extends XposedModule {
                 if (terminal || (commit && gesture.pilfered)) {
                     boolean claimed = !gesture.isCorner() || gesture.pilfered;
                     boolean trigger = claimed && commit && hasAction;
-                    if (gesture.isCorner()) {
-                        log(Log.INFO, TAG, "corner END kind=" + kind
-                                + " pilfered=" + gesture.pilfered
-                                + " tracking=" + gesture.isTracking()
-                                + " dx=" + gesture.inwardDistance()
-                                + " dy=" + gesture.verticalDelta()
-                                + " sel=" + (selection == null ? "null" : selection.action())
-                                + " ready=" + gesture.actionReady
-                                + " trigger=" + trigger);
-                    }
                     if (!trigger && terminal && kind == MotionEvent.ACTION_UP
                             && !gesture.isCorner() && !gesture.pilfered
                             && gesture.downEvent != null) {
@@ -278,15 +373,7 @@ public final class ColorOsModule extends XposedModule {
             float density = ui.getResources().getDisplayMetrics().density;
             float bottomGestureTop = size.y - Math.max((int) bottomHeight.invoke(config), 50 * density);
             boolean cornerLeft = x < size.x / 2f;
-            float cornerWidth = prefs.getInt(Settings.CORNER_WIDTH, Settings.DEFAULT_CORNER_WIDTH)
-                    * density;
-            float cornerHeight = prefs.getInt(Settings.CORNER_HEIGHT, Settings.DEFAULT_CORNER_HEIGHT)
-                    * density;
-            float edgeDist = cornerLeft ? x : size.x - x;
-            float cornerBottomWidth = Math.max(cornerWidth, Math.min(cornerHeight, size.x * 0.25f));
-            boolean corner = prefs.getBoolean(Settings.CORNERS, false)
-                    && ((y >= size.y - cornerHeight && edgeDist < cornerWidth)
-                        || (y >= bottomGestureTop && edgeDist < cornerBottomWidth));
+            boolean corner = isCornerTouch(prefs, x, y, size.x, size.y, density, bottomGestureTop);
             if ((!edge && !corner)
                     || ui.getSystemService(KeyguardManager.class).isKeyguardLocked()) {
                 return chain.proceed();
@@ -297,10 +384,6 @@ public final class ColorOsModule extends XposedModule {
                 if (gesture.hasBindings()) {
                     setBatchingEnabled.invoke(handler, false);
                     if (y >= bottomGestureTop) gesture.pilfered = pilfer(chain);
-                    log(Log.INFO, TAG, "corner DOWN x=" + x + " y=" + y
-                            + " bottomTop=" + bottomGestureTop
-                            + " left=" + cornerLeft
-                            + " pilfered=" + gesture.pilfered);
                     begin(detector, gesture);
                     return null;
                 }
@@ -316,7 +399,6 @@ public final class ColorOsModule extends XposedModule {
                 if (gesture.hasBindings()) {
                     setBatchingEnabled.invoke(handler, false);
                     gesture.downEvent = MotionEvent.obtain(event);
-                    log(Log.INFO, TAG, "homeEdge DOWN x=" + x + " y=" + y + " left=" + left);
                     begin(detector, gesture);
                     return null;
                 }
@@ -325,9 +407,6 @@ public final class ColorOsModule extends XposedModule {
             if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
                 if (accepts(detector)) {
                     begin(detector, new Gesture(ui, prefs, event, side.getBoolean(detector), false, false));
-                } else if (home) {
-                    log(Log.INFO, TAG, "homeEdge SKIPPED x=" + x + " y=" + y
-                            + " homeEdge=" + homeEdge + " handler=" + (handler != null));
                 }
             }
             return result;

@@ -92,12 +92,12 @@ public final class MainActivity extends AppCompatActivity {
         toolbar.addView(title, weighted());
         restartButton = null;
         if (!corner) {
-            restartButton = filledButton(getString(R.string.coside_restart_system_ui),
+            restartButton = filledButton(getString(R.string.coside_restart),
                     surfaceStrongColor(), textColor());
             restartButton.setEnabled(!restartingSystemUi);
             restartButton.setOnClickListener(view -> {
                 performTapHaptic(view);
-                confirmSystemUiRestart();
+                confirmRestart();
             });
             toolbar.addView(restartButton, new LinearLayout.LayoutParams(-2, -2));
         }
@@ -260,28 +260,44 @@ public final class MainActivity extends AppCompatActivity {
                 ? R.string.coside_connected : R.string.coside_connect);
     }
 
-    private void confirmSystemUiRestart() {
+    private void confirmRestart() {
+        CharSequence[] items = {
+                getString(R.string.coside_restart_system_ui),
+                getString(R.string.coside_restart_launcher),
+                getString(R.string.coside_restart_both)
+        };
         AlertDialog dialog = new AlertDialog.Builder(this)
-                .setTitle(R.string.coside_restart_system_ui)
+                .setTitle(R.string.coside_restart)
+                .setItems(items, (window, which) -> {
+                    if (which == 0) {
+                        restartProcesses("/system/bin/pkill -KILL -f -x 'com[.]android[.]systemui'",
+                                R.string.coside_restart_requested);
+                    } else if (which == 1) {
+                        restartProcesses("/system/bin/pkill -KILL -f -x 'com[.]android[.]launcher'",
+                                R.string.coside_restart_launcher_requested);
+                    } else if (which == 2) {
+                        restartProcesses(
+                                "/system/bin/pkill -KILL -f -x 'com[.]android[.]launcher' ; "
+                                        + "/system/bin/pkill -KILL -f -x 'com[.]android[.]systemui'",
+                                R.string.coside_restart_both_requested);
+                    }
+                })
                 .setNegativeButton(R.string.core_action_cancel, null)
-                .setPositiveButton(R.string.coside_restart, (window, which) -> restartSystemUi())
                 .show();
         styleDialog(dialog);
         attachDialogButtonHaptics(dialog);
     }
 
-    private void restartSystemUi() {
+    private void restartProcesses(String command, int successMessage) {
         restartingSystemUi = true;
-        restartButton.setEnabled(false);
+        if (restartButton != null) restartButton.setEnabled(false);
         new Thread(() -> {
             boolean success = false;
             try {
-                Process process = new ProcessBuilder("su", "-c",
-                        "/system/bin/pkill -KILL -f -x 'com[.]android[.]systemui'")
-                        .start();
+                Process process = new ProcessBuilder("su", "-c", command).start();
                 success = process.waitFor() == 0;
             } catch (IOException error) {
-                Log.w("CoSideGesture", "Could not run su to restart System UI", error);
+                Log.w("CoSideGesture", "Could not run su to restart target process", error);
             } catch (InterruptedException error) {
                 Thread.currentThread().interrupt();
             }
@@ -289,11 +305,10 @@ public final class MainActivity extends AppCompatActivity {
             runOnUiThread(() -> {
                 restartingSystemUi = false;
                 if (restartButton != null) restartButton.setEnabled(true);
-                Toast.makeText(this, signalSent ? R.string.coside_restart_requested
-                        : R.string.coside_restart_failed,
+                Toast.makeText(this, signalSent ? successMessage : R.string.coside_restart_failed,
                         signalSent ? Toast.LENGTH_SHORT : Toast.LENGTH_LONG).show();
             });
-        }, "system-ui-restart").start();
+        }, "process-restart").start();
     }
 
     private void addSection(LinearLayout page, int titleId, LinearLayout options) {
