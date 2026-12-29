@@ -13,12 +13,16 @@ final class CornerRegionPreview extends View {
     private final float density;
     private final float screenWidthDp;
     private final float screenHeightDp;
+    private final float topLeftRadiusDp;
+    private final float topRightRadiusDp;
+    private final float bottomLeftRadiusDp;
+    private final float bottomRightRadiusDp;
     private final int surfaceColor;
     private final int outlineColor;
     private final int regionColor;
     private float scale;
-    private int regionWidthDp;
-    private int regionHeightDp;
+    private int bandWidthDp;
+    private int armLengthDp;
 
     CornerRegionPreview(MainActivity activity) {
         super(activity);
@@ -26,15 +30,19 @@ final class CornerRegionPreview extends View {
         var bounds = activity.getWindowManager().getMaximumWindowMetrics().getBounds();
         screenWidthDp = bounds.width() / density;
         screenHeightDp = bounds.height() / density;
+        topLeftRadiusDp = CornerRegion.topCornerRadiusPx(activity, true, density) / density;
+        topRightRadiusDp = CornerRegion.topCornerRadiusPx(activity, false, density) / density;
+        bottomLeftRadiusDp = CornerRegion.bottomCornerRadiusPx(activity, true, density) / density;
+        bottomRightRadiusDp = CornerRegion.bottomCornerRadiusPx(activity, false, density) / density;
         surfaceColor = activity.surfaceColor();
         outlineColor = activity.strokeColor();
         regionColor = activity.primaryColor();
         setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
     }
 
-    void setRegion(int widthDp, int heightDp) {
-        regionWidthDp = widthDp;
-        regionHeightDp = heightDp;
+    void setRegion(int widthDp, int lengthDp) {
+        bandWidthDp = widthDp;
+        armLengthDp = lengthDp;
         invalidate();
     }
 
@@ -48,7 +56,14 @@ final class CornerRegionPreview extends View {
         float top = (height - screenHeight) / 2;
         screen.set(left, top, left + screenWidth, top + screenHeight);
         screenClip.rewind();
-        screenClip.addRoundRect(screen, 12 * density, 12 * density, Path.Direction.CW);
+        float maxRadius = Math.min(screenWidth, screenHeight) * 0.5f;
+        float tl = Math.min(topLeftRadiusDp * scale, maxRadius);
+        float tr = Math.min(topRightRadiusDp * scale, maxRadius);
+        float br = Math.min(bottomRightRadiusDp * scale, maxRadius);
+        float bl = Math.min(bottomLeftRadiusDp * scale, maxRadius);
+        screenClip.addRoundRect(screen,
+                new float[]{tl, tl, tr, tr, br, br, bl, bl},
+                Path.Direction.CW);
     }
 
     @Override protected void onDraw(Canvas canvas) {
@@ -59,14 +74,12 @@ final class CornerRegionPreview extends View {
         int checkpoint = canvas.save();
         canvas.clipPath(screenClip);
         paint.setColor(regionColor);
-        float width = regionWidthDp * scale;
-        float top = screen.bottom - regionHeightDp * scale;
-        canvas.drawRect(screen.left, top, screen.left + width, screen.bottom, paint);
-        canvas.drawRect(screen.right - width, top, screen.right, screen.bottom, paint);
-        float bottomWidth = Math.max(regionWidthDp, Math.min(regionHeightDp, screenWidthDp * 0.25f)) * scale;
-        float bottomTop = screen.bottom - 50f * scale;
-        canvas.drawRect(screen.left, bottomTop, screen.left + bottomWidth, screen.bottom, paint);
-        canvas.drawRect(screen.right - bottomWidth, bottomTop, screen.right, screen.bottom, paint);
+        float bandWidth = bandWidthDp * scale;
+        float armLength = armLengthDp * scale;
+        canvas.drawPath(CornerRegion.buildBandPath(
+                screen, true, bandWidth, armLength, bottomLeftRadiusDp * scale), paint);
+        canvas.drawPath(CornerRegion.buildBandPath(
+                screen, false, bandWidth, armLength, bottomRightRadiusDp * scale), paint);
 
         paint.setColor(outlineColor);
         float center = screen.centerX();

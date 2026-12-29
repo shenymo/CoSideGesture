@@ -3,9 +3,10 @@
     <string name="coside_back">返回</string>
     <string name="coside_enable">启用侧边手势</string>
     <string name="coside_home_gestures">桌面侧边手势</string>
-    <string name="coside_corner_region">边角屏蔽区域</string>
-    <string name="coside_corner_width">宽度</string>
-    <string name="coside_corner_height">高度</string>
+    <string name="coside_corner_region">底角环带触发区</string>
+    <string name="coside_corner_width">环带宽度</string>
+    <string name="coside_corner_height">两边长度</string>
+    <string name="coside_corner_dimensions">宽 %1$d dp · 长 %2$d dp</string>
     <string name="coside_haptics">触觉反馈</string>
     <string name="coside_connected">LSPosed 已连接</string>
     <string name="coside_connect">在 LSPosed 启用 CoSideGesture 并勾选系统界面和系统桌面，然后重启。</string>

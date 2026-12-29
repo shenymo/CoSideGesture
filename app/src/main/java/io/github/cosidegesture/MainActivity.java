@@ -185,10 +185,12 @@ public final class MainActivity extends AppCompatActivity {
         LinearLayout actions = column();
         addAction(actions, R.string.core_corner_actions_zones_title, R.string.core_action_edit,
                 () -> openEditor(true));
-        int width = prefs.getInt(Settings.CORNER_WIDTH, Settings.DEFAULT_CORNER_WIDTH);
-        int height = prefs.getInt(Settings.CORNER_HEIGHT, Settings.DEFAULT_CORNER_HEIGHT);
+        int width = CornerRegion.clampWidthDp(
+                prefs.getInt(Settings.CORNER_WIDTH, Settings.DEFAULT_CORNER_WIDTH));
+        int length = CornerRegion.clampLengthDp(
+                prefs.getInt(Settings.CORNER_HEIGHT, Settings.DEFAULT_CORNER_HEIGHT));
         addAction(actions, R.string.coside_corner_region,
-                getString(R.string.coside_corner_dimensions, width, height), this::editCornerRegion);
+                getString(R.string.coside_corner_dimensions, width, length), this::editCornerRegion);
         addSection(page, R.string.core_corner_gesture_section, actions);
         LinearLayout distances = column();
         addSwitch(distances, R.string.core_corner_split_distance_title, Settings.CORNER_SPLIT, false,
@@ -207,12 +209,16 @@ public final class MainActivity extends AppCompatActivity {
         editor.addView(preview, new LinearLayout.LayoutParams(-1, dp(268)));
 
         Slider width = addCornerSlider(editor, R.string.coside_corner_width,
-                prefs.getInt(Settings.CORNER_WIDTH, Settings.DEFAULT_CORNER_WIDTH), 8, 120);
-        Slider height = addCornerSlider(editor, R.string.coside_corner_height,
-                prefs.getInt(Settings.CORNER_HEIGHT, Settings.DEFAULT_CORNER_HEIGHT), 16, 240);
-        Runnable updatePreview = () -> preview.setRegion((int) width.getValue(), (int) height.getValue());
+                CornerRegion.clampWidthDp(
+                        prefs.getInt(Settings.CORNER_WIDTH, Settings.DEFAULT_CORNER_WIDTH)),
+                Settings.MIN_CORNER_WIDTH, Settings.MAX_CORNER_WIDTH);
+        Slider length = addCornerSlider(editor, R.string.coside_corner_height,
+                CornerRegion.clampLengthDp(
+                        prefs.getInt(Settings.CORNER_HEIGHT, Settings.DEFAULT_CORNER_HEIGHT)),
+                Settings.MIN_CORNER_LENGTH, Settings.MAX_CORNER_LENGTH);
+        Runnable updatePreview = () -> preview.setRegion((int) width.getValue(), (int) length.getValue());
         width.addOnChangeListener((slider, value, fromUser) -> updatePreview.run());
-        height.addOnChangeListener((slider, value, fromUser) -> updatePreview.run());
+        length.addOnChangeListener((slider, value, fromUser) -> updatePreview.run());
         updatePreview.run();
 
         ScrollView scroll = new ScrollView(this);
@@ -221,9 +227,9 @@ public final class MainActivity extends AppCompatActivity {
                 .setView(scroll).setNegativeButton(R.string.core_action_cancel, null)
                 .setPositiveButton(R.string.core_action_save, (window, which) -> {
                     int widthDp = (int) width.getValue();
-                    int heightDp = (int) height.getValue();
+                    int lengthDp = (int) length.getValue();
                     prefs.edit().putInt(Settings.CORNER_WIDTH, widthDp)
-                            .putInt(Settings.CORNER_HEIGHT, heightDp).apply();
+                            .putInt(Settings.CORNER_HEIGHT, lengthDp).apply();
                     render(true);
                 }).show();
         styleDialog(dialog);

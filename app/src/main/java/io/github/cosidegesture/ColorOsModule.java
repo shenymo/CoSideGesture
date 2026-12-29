@@ -65,16 +65,9 @@ public final class ColorOsModule extends XposedModule {
         }
     }
 
-    static boolean isCornerTouch(SharedPreferences prefs, float x, float y,
-            int width, int height, float density, float bottomGestureTop) {
-        if (!prefs.getBoolean(Settings.CORNERS, false)) return false;
-        boolean cornerLeft = x < width / 2f;
-        float cornerWidth = prefs.getInt(Settings.CORNER_WIDTH, Settings.DEFAULT_CORNER_WIDTH) * density;
-        float cornerHeight = prefs.getInt(Settings.CORNER_HEIGHT, Settings.DEFAULT_CORNER_HEIGHT) * density;
-        float edgeDist = cornerLeft ? x : width - x;
-        float cornerBottomWidth = Math.max(cornerWidth, Math.min(cornerHeight, width * 0.25f));
-        return (y >= height - cornerHeight && edgeDist < cornerWidth)
-                || (y >= bottomGestureTop && edgeDist < cornerBottomWidth);
+    static boolean isCornerTouch(Context context, SharedPreferences prefs, float x, float y,
+            int width, int height, float density) {
+        return CornerRegion.contains(context, prefs, x, y, width, height, density);
     }
 
     private static boolean hasCornerBindings(SharedPreferences prefs, boolean left) {
@@ -137,8 +130,7 @@ public final class ColorOsModule extends XposedModule {
                 float density = service.getResources().getDisplayMetrics().density;
                 float x = event.getX();
                 float y = event.getY();
-                float bottomGestureTop = height - 50f * density;
-                if (isCornerTouch(prefs, x, y, width, height, density, bottomGestureTop)
+                if (isCornerTouch(service, prefs, x, y, width, height, density)
                         && hasCornerBindings(prefs, x < width / 2f)
                         && !service.getSystemService(KeyguardManager.class).isKeyguardLocked()) {
                     suppressedDownTime = event.getDownTime();
@@ -388,7 +380,7 @@ public final class ColorOsModule extends XposedModule {
             float density = ui.getResources().getDisplayMetrics().density;
             float bottomGestureTop = size.y - Math.max((int) bottomHeight.invoke(config), 50 * density);
             boolean cornerLeft = x < size.x / 2f;
-            boolean corner = isCornerTouch(prefs, x, y, size.x, size.y, density, bottomGestureTop);
+            boolean corner = isCornerTouch(ui, prefs, x, y, size.x, size.y, density);
             if ((!edge && !corner)
                     || ui.getSystemService(KeyguardManager.class).isKeyguardLocked()) {
                 return chain.proceed();
@@ -398,7 +390,6 @@ public final class ColorOsModule extends XposedModule {
                 Gesture gesture = new Gesture(ui, prefs, event, cornerLeft, true, true);
                 if (gesture.hasBindings()) {
                     setBatchingEnabled.invoke(handler, false);
-                    if (y >= bottomGestureTop) gesture.pilfered = pilfer(chain);
                     begin(detector, gesture);
                     return null;
                 }

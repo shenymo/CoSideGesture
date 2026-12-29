@@ -11,8 +11,12 @@ final class Settings {
     static final String CORNERS = "corners";
     static final String CORNER_WIDTH = "corner_width_dp";
     static final String CORNER_HEIGHT = "corner_height_dp";
-    static final int DEFAULT_CORNER_WIDTH = 32;
-    static final int DEFAULT_CORNER_HEIGHT = 144;
+    static final int MIN_CORNER_WIDTH = 8;
+    static final int MAX_CORNER_WIDTH = 80;
+    static final int DEFAULT_CORNER_WIDTH = 24;
+    static final int MIN_CORNER_LENGTH = 24;
+    static final int MAX_CORNER_LENGTH = 200;
+    static final int DEFAULT_CORNER_HEIGHT = 96;
     static final String SPLIT = "split";
     static final String FAR = "far";
     static final String CORNER_SPLIT = "corner_split";
