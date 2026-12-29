@@ -531,7 +531,7 @@ public final class ColorOsModule extends XposedModule {
             state.step(view);
             float displayAngle = state.displayAngle;
             float displayScale = state.displayScale;
-            if (Math.abs(displayAngle) < 0.05f && Math.abs(displayScale - 1f) < 0.005f) {
+            if (pos != 0 && Math.abs(displayAngle) < 0.05f && Math.abs(displayScale - 1f) < 0.005f) {
                 return false;
             }
             try {
@@ -590,7 +590,7 @@ public final class ColorOsModule extends XposedModule {
                         Matrix matrix = scratchMatrix.get();
                         matrix.set(origMatrix);
                         matrix.preScale(displayScale, displayScale, halfIcon, halfIcon);
-                        matrix.preRotate(pos == 0 ? displayAngle : -displayAngle, halfIcon, halfIcon);
+                        matrix.preRotate(pos == 0 ? 180f + displayAngle : -displayAngle, halfIcon, halfIcon);
                         canvas.drawBitmap(icon, matrix, iPaint);
                     }
                 }

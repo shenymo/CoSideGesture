@@ -372,9 +372,9 @@ final class SideSwipeFeedback {
                 canvas.translate(iconCenterX, tipY);
                 canvas.rotate(rotateDeg);
                 shape.reset();
-                shape.moveTo(arm * 0.55f, -arm);
-                shape.lineTo(-arm * 0.55f, 0f);
-                shape.lineTo(arm * 0.55f, arm);
+                shape.moveTo(-sign * arm * 0.55f, -arm);
+                shape.lineTo(sign * arm * 0.55f, 0f);
+                shape.lineTo(-sign * arm * 0.55f, arm);
                 canvas.drawPath(shape, marker);
                 canvas.restoreToCount(save);
             }
