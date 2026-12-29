@@ -24,7 +24,7 @@ final class Gesture {
     private int fanZone = -1;
     final long downTime;
     final int touchSlop;
-    final boolean floatingArrow;
+    final int animationStyle;
     final boolean standalone;
     private final float startY;
     Selection preview;
@@ -79,7 +79,9 @@ final class Gesture {
         this.standalone = standalone;
         float density = context.getResources().getDisplayMetrics().density;
         touchSlop = ViewConfiguration.get(context).getScaledTouchSlop();
-        floatingArrow = prefs.getInt(Settings.ANIMATION, Settings.FLOATING_ARROW) != Settings.RIBBON;
+        int style = prefs.getInt(Settings.ANIMATION, Settings.FLOATING_ARROW);
+        animationStyle = (style == Settings.RIBBON || style == Settings.NATIVE_SLANT)
+                ? style : Settings.FLOATING_ARROW;
         downTime = down.getDownTime();
         startY = down.getY();
         fan = !corner && prefs.getBoolean(Settings.FAN, false);

@@ -163,8 +163,13 @@ public final class MainActivity extends AppCompatActivity {
 
         LinearLayout preview = column();
         int animation = prefs.getInt(Settings.ANIMATION, Settings.FLOATING_ARROW);
-        int[] animations = {R.string.card_back_anim_ribbon, R.string.card_back_anim_floating_arrow};
-        int selectedAnimation = animation == Settings.RIBBON ? Settings.RIBBON : Settings.FLOATING_ARROW;
+        int[] animations = {
+                R.string.card_back_anim_ribbon,
+                R.string.card_back_anim_floating_arrow,
+                R.string.card_back_anim_native_slant
+        };
+        int selectedAnimation = (animation == Settings.RIBBON || animation == Settings.NATIVE_SLANT)
+                ? animation : Settings.FLOATING_ARROW;
         addChoice(preview, R.string.card_back_anim_style_title, animations[selectedAnimation],
                 animations, selectedAnimation, index -> {
                     prefs.edit().putInt(Settings.ANIMATION, index).apply();

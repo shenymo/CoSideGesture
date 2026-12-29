@@ -21,6 +21,7 @@ final class Settings {
     static final String ANIMATION = "side_back_animation_style";
     static final int RIBBON = 0;
     static final int FLOATING_ARROW = 1;
+    static final int NATIVE_SLANT = 2;
     static final String HAPTIC = "haptic";
     static final String RELEASE = "release";
 

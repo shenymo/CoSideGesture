@@ -10,6 +10,7 @@ import android.graphics.PixelFormat;
 import android.graphics.Typeface;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.util.Log;
 import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
@@ -17,19 +18,95 @@ import android.view.View;
 import android.view.WindowManager;
 import android.view.animation.PathInterpolator;
 
+import java.lang.ref.WeakReference;
+
 final class SideSwipeFeedback {
     private static final PathInterpolator CANCEL = new PathInterpolator(.4f, 0f, .2f, 1f);
     private static final PathInterpolator COMMIT = new PathInterpolator(.2f, .75f, .3f, 1f);
     private static final PathInterpolator DISTANCE = new PathInterpolator(.2f, 0f, .2f, 1f);
     private static final int TYPE_NAVIGATION_BAR_PANEL = 2024;
     private final Handler main = new Handler(Looper.getMainLooper());
+    private final NativeSlantState[] nativeStates = {new NativeSlantState(), new NativeSlantState()};
     private Gesture current;
     private WindowManager windows;
     private Indicator view;
     private boolean attachAttempted;
     private volatile int replacedSide = -1;
 
+    static final class NativeSlantState {
+        volatile boolean active;
+        volatile int generation;
+        volatile float targetAngle;
+        volatile int tier = -1;
+        volatile WeakReference<View> viewRef;
+
+        private int drawnGeneration = -1;
+        float displayAngle;
+        float displayScale = 1f;
+        private long lastDrawTimeMs;
+
+        void resetForGesture(boolean enable) {
+            active = enable;
+            targetAngle = 0f;
+            tier = -1;
+            generation++;
+        }
+
+        void update(float angle, int newTier) {
+            boolean changed = Math.abs(targetAngle - angle) > 0.05f || tier != newTier;
+            targetAngle = angle;
+            tier = newTier;
+            if (changed) {
+                WeakReference<View> ref = viewRef;
+                View target = ref == null ? null : ref.get();
+                if (target != null && target.getVisibility() == View.VISIBLE) {
+                    target.postInvalidateOnAnimation();
+                }
+            }
+        }
+
+        void step(View navView) {
+            WeakReference<View> ref = viewRef;
+            if (ref == null || ref.get() != navView) {
+                viewRef = new WeakReference<>(navView);
+            }
+            long now = SystemClock.uptimeMillis();
+            int gen = generation;
+            if (drawnGeneration != gen) {
+                drawnGeneration = gen;
+                displayAngle = targetAngle;
+                displayScale = targetScaleForTier(tier);
+                lastDrawTimeMs = now;
+                return;
+            }
+            float goalAngle = targetAngle;
+            float goalScale = targetScaleForTier(tier);
+            long dt = Math.max(1L, Math.min(50L, now - lastDrawTimeMs));
+            lastDrawTimeMs = now;
+            float factor = 1f - (float) Math.exp(-dt / 45f);
+            displayAngle += (goalAngle - displayAngle) * factor;
+            displayScale += (goalScale - displayScale) * factor;
+            boolean settling = Math.abs(goalAngle - displayAngle) > 0.15f
+                    || Math.abs(goalScale - displayScale) > 0.005f;
+            if (settling) {
+                navView.postInvalidateOnAnimation();
+            } else {
+                displayAngle = goalAngle;
+                displayScale = goalScale;
+            }
+        }
+
+        private static float targetScaleForTier(int tier) {
+            return tier <= 0 ? 1f : tier == 1 ? 1.10f : 1.20f;
+        }
+    }
+
     void begin(Gesture gesture) {
+        int side = gesture.isLeft() ? 0 : 1;
+        boolean useNativeSlant = !gesture.isCorner() && !gesture.standalone
+                && gesture.animationStyle == Settings.NATIVE_SLANT;
+        nativeStates[side].resetForGesture(useNativeSlant);
+        nativeStates[1 - side].active = false;
         main.post(() -> {
             clear();
             current = gesture;
@@ -43,14 +120,21 @@ final class SideSwipeFeedback {
         float vertical = gesture.verticalDelta();
         float angle = gesture.arrowAngle();
         int tier = selection == null ? -1 : selection.tier();
+        boolean nativeSlant = !gesture.isCorner() && !gesture.standalone
+                && gesture.animationStyle == Settings.NATIVE_SLANT;
+        if (nativeSlant) {
+            nativeStates[gesture.isLeft() ? 0 : 1].update(angle, tier);
+        }
         boolean moved = gesture.isCorner() ? gesture.movedInCorner(gesture.touchSlop)
                 : inward > gesture.touchSlop;
+        boolean needsOverlay = !gesture.isCorner()
+                && (!nativeSlant || (label != null && !label.isEmpty()));
         main.post(() -> {
             if (current != gesture) return;
             if (haptic) HapticFeedbackUtils.perform(context, null, HapticFeedbackConstants.CONTEXT_CLICK);
-            if (!gesture.isCorner() && !ending && !attachAttempted && moved) {
+            if (needsOverlay && !ending && !attachAttempted && moved) {
                 attachAttempted = true;
-                attach(context, gesture);
+                attach(context, gesture, nativeSlant);
             }
             if (view != null) view.move(inward, vertical, angle, tier, label, eventTime, ending);
         });
@@ -68,7 +152,13 @@ final class SideSwipeFeedback {
         return replacedSide == side;
     }
 
-    private void attach(Context context, Gesture gesture) {
+    NativeSlantState nativeSlantState(int side) {
+        if (side != 0 && side != 1) return null;
+        NativeSlantState state = nativeStates[side];
+        return state.active ? state : null;
+    }
+
+    private void attach(Context context, Gesture gesture, boolean labelOnly) {
         try {
             windows = context.getSystemService(WindowManager.class);
             var params = new WindowManager.LayoutParams(
@@ -83,9 +173,11 @@ final class SideSwipeFeedback {
             params.setTitle("CoSideGesture:SwipeFeedback");
             params.packageName = context.getPackageName();
             Reflect.call(params, "setTrustedOverlay");
-            view = new Indicator(context, gesture);
+            view = new Indicator(context, gesture, labelOnly);
             windows.addView(view, params);
-            replacedSide = gesture.isLeft() ? 0 : 1;
+            if (!labelOnly) {
+                replacedSide = gesture.isLeft() ? 0 : 1;
+            }
         } catch (ReflectiveOperationException | RuntimeException error) {
             windows = null;
             view = null;
@@ -107,7 +199,8 @@ final class SideSwipeFeedback {
 
     private final class Indicator extends View {
         private final boolean fromLeft;
-        private final boolean floatingArrow;
+        private final int animationStyle;
+        private final boolean labelOnly;
         private final float startY;
         private final float density;
         private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -120,6 +213,7 @@ final class SideSwipeFeedback {
         private float inward;
         private float vertical;
         private float angle;
+        private float smoothedAngleDeg;
         private int tier = -1;
         private float distanceProgress;
         private String label;
@@ -128,10 +222,11 @@ final class SideSwipeFeedback {
         private ValueAnimator distanceAnimator;
         private ValueAnimator releaseAnimator;
 
-        Indicator(Context context, Gesture gesture) {
+        Indicator(Context context, Gesture gesture, boolean labelOnly) {
             super(context);
             fromLeft = gesture.isLeft();
-            floatingArrow = gesture.floatingArrow;
+            animationStyle = gesture.animationStyle;
+            this.labelOnly = labelOnly;
             startY = gesture.startY();
             lastMoveTime = gesture.downTime;
             density = getResources().getDisplayMetrics().density;
@@ -140,12 +235,19 @@ final class SideSwipeFeedback {
             outline.setStrokeJoin(Paint.Join.ROUND);
             marker.setStrokeCap(Paint.Cap.ROUND);
             marker.setStrokeJoin(Paint.Join.ROUND);
-            if (floatingArrow) {
+            if (animationStyle == Settings.FLOATING_ARROW) {
                 outline.setColor(Color.BLACK);
                 outline.setStrokeWidth(dp(5f));
                 marker.setColor(Color.WHITE);
                 marker.setStyle(Paint.Style.STROKE);
                 marker.setStrokeWidth(dp(3f));
+            } else if (animationStyle == Settings.NATIVE_SLANT) {
+                fill.setColor(0xff1c1c1c);
+                outline.setColor(Color.WHITE);
+                outline.setStrokeWidth(dp(0.5f));
+                marker.setColor(Color.WHITE);
+                marker.setStyle(Paint.Style.STROKE);
+                marker.setStrokeWidth(dp(2.2f));
             } else {
                 fill.setColor(0xff3c3c3c);
                 outline.setColor(Color.WHITE);
@@ -164,8 +266,10 @@ final class SideSwipeFeedback {
         void move(float inward, float vertical, float angle, int tier, String label,
                 long eventTime, boolean ending) {
             this.inward = Math.max(0f, inward);
-            float smoothing = 1f - (float) Math.exp(-Math.max(1L, eventTime - lastMoveTime) / 30f);
+            long dt = Math.max(1L, eventTime - lastMoveTime);
+            float smoothing = 1f - (float) Math.exp(-dt / 30f);
             this.vertical += (vertical - this.vertical) * smoothing;
+            this.smoothedAngleDeg += (angle - this.smoothedAngleDeg) * (1f - (float) Math.exp(-dt / 45f));
             lastMoveTime = eventTime;
             this.angle = (float) Math.toRadians(angle);
             this.label = label;
@@ -192,6 +296,10 @@ final class SideSwipeFeedback {
             this.committed = committed;
             label = null;
             if (distanceAnimator != null) distanceAnimator.cancel();
+            if (labelOnly) {
+                clear();
+                return;
+            }
             releaseAnimator = ValueAnimator.ofFloat(0f, 1f);
             releaseAnimator.setDuration(committed ? 196L : 228L);
             releaseAnimator.setInterpolator(committed ? COMMIT : CANCEL);
@@ -213,9 +321,63 @@ final class SideSwipeFeedback {
             float edge = fromLeft ? 0f : getWidth();
             float sign = fromLeft ? 1f : -1f;
             float opacity = 1f - releaseProgress;
-            if (floatingArrow) drawArrow(canvas, edge, sign, opacity);
-            else drawRibbon(canvas, edge, sign, opacity);
+            if (!labelOnly) {
+                if (animationStyle == Settings.FLOATING_ARROW) {
+                    drawArrow(canvas, edge, sign, opacity);
+                } else if (animationStyle == Settings.NATIVE_SLANT) {
+                    drawNativeSlantFallback(canvas, edge, sign, opacity);
+                } else {
+                    drawRibbon(canvas, edge, sign, opacity);
+                }
+            }
             if (label != null && !label.isEmpty()) drawLabel(canvas, edge, sign);
+        }
+
+        private void drawNativeSlantFallback(Canvas canvas, float edge, float sign, float opacity) {
+            float maxReach = dp(38.6f);
+            float reach = Math.min(maxReach, inward * 0.36f) * opacity;
+            if (reach <= 0.5f) return;
+            float radius = dp(104.5f);
+            float offset1 = dp(56f);
+            float offset2 = dp(39f);
+            float tipY = Math.max(radius, Math.min(getHeight() - radius, startY + vertical * 0.28f));
+            float clampedDeg = Math.max(-55f, Math.min(55f, smoothedAngleDeg));
+            float sinA = (float) Math.sin(Math.toRadians(clampedDeg));
+            float baseShiftY = Math.max(-radius * 0.42f, Math.min(radius * 0.42f, -reach * sinA * 0.9f));
+            float baseY = Math.max(radius, Math.min(getHeight() - radius, tipY + baseShiftY));
+            float upperOffset2 = offset2 * (1f + 0.14f * sinA);
+            float lowerOffset2 = offset2 * (1f - 0.14f * sinA);
+            float tipX = edge + sign * reach;
+
+            shape.reset();
+            shape.moveTo(edge, baseY - radius);
+            shape.cubicTo(edge, baseY - (radius - offset1), tipX, tipY - upperOffset2, tipX, tipY);
+            shape.cubicTo(tipX, tipY + lowerOffset2, edge, baseY + (radius - offset1), edge, baseY + radius);
+            shape.close();
+            fill.setAlpha(Math.round(191f * opacity));
+            outline.setAlpha(Math.round(77f * opacity));
+            canvas.drawPath(shape, fill);
+            canvas.drawPath(shape, outline);
+
+            float arrowThreshold = dp(18f);
+            if (reach > arrowThreshold) {
+                float arrowAlpha = Math.min(1f, (reach - arrowThreshold) / dp(10f)) * opacity;
+                float iconSize = dp(18f);
+                float iconCenterX = tipX - sign * (dp(8.8f) + iconSize * 0.5f);
+                float scale = tier <= 0 ? 1f : tier == 1 ? 1.10f : 1.20f;
+                float rotateDeg = fromLeft ? smoothedAngleDeg : -smoothedAngleDeg;
+                float arm = dp(4.5f) * scale;
+                marker.setAlpha(Math.round(255f * arrowAlpha));
+                int save = canvas.save();
+                canvas.translate(iconCenterX, tipY);
+                canvas.rotate(rotateDeg);
+                shape.reset();
+                shape.moveTo(arm * 0.55f, -arm);
+                shape.lineTo(-arm * 0.55f, 0f);
+                shape.lineTo(arm * 0.55f, arm);
+                canvas.drawPath(shape, marker);
+                canvas.restoreToCount(save);
+            }
         }
 
         private void drawArrow(Canvas canvas, float edge, float sign, float opacity) {
@@ -301,8 +463,8 @@ final class SideSwipeFeedback {
             float margin = dp(8f);
             float width = Math.min(getWidth() - 2f * margin, labelPaint.measureText(label) + dp(36f));
             if (width <= 0f || getHeight() < height) return;
-            float x = edge + sign * ribbonReach();
-            float y = startY + vertical * .58f - dp(30f);
+            float x = labelOnly ? edge + sign * dp(72f) : edge + sign * ribbonReach();
+            float y = startY + vertical * (labelOnly ? .28f : .58f) - dp(30f);
             float left = Math.max(margin, Math.min(getWidth() - width - margin, x - width / 2f));
             float top = Math.max(margin, Math.min(getHeight() - height - margin, y - height / 2f));
             canvas.drawRoundRect(left, top, left + width, top + height, height / 2f, height / 2f,

@@ -18,6 +18,7 @@
     <string name="card_back_anim_style_title">Animation Style</string>
     <string name="card_back_anim_ribbon">Ribbon Animation</string>
     <string name="card_back_anim_floating_arrow">Floating Back Arrow</string>
+    <string name="card_back_anim_native_slant">Native Enhanced (Slant)</string>
     <string name="core_action_cancel">Cancel</string>
     <string name="core_action_edit">Edit</string>
     <string name="core_action_save">Save</string>

@@ -3,8 +3,13 @@ package io.github.cosidegesture;
 import android.app.KeyguardManager;
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.graphics.Bitmap;
 import android.graphics.Canvas;
+import android.graphics.Matrix;
+import android.graphics.Paint;
+import android.graphics.Path;
 import android.graphics.Point;
+import android.graphics.PointF;
 import android.graphics.Rect;
 import android.os.Handler;
 import android.util.Log;
@@ -232,13 +237,23 @@ public final class ColorOsModule extends XposedModule {
                         "com.oplus.systemui.navigationbar.gesture.sidegesture.view.SideGestureNavView",
                         false, loader);
                 Field position = Reflect.field(navView, "position");
+                NativeSlantRenderer nativeSlant = NativeSlantRenderer.tryCreate(navView, loader);
                 hook(Reflect.method(navView, "onDraw", Canvas.class))
                         .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                         .intercept(chain -> {
                             View view = (View) chain.getThisObject();
                             var display = view.getDisplay();
-                            if (display != null && display.getDisplayId() == 0
-                                    && feedback.replacesNative(position.getInt(view))) return null;
+                            if (display == null || display.getDisplayId() != 0) {
+                                return chain.proceed();
+                            }
+                            int pos = position.getInt(view);
+                            if (feedback.replacesNative(pos)) return null;
+                            if (nativeSlant != null) {
+                                SideSwipeFeedback.NativeSlantState slant = feedback.nativeSlantState(pos);
+                                if (slant != null && nativeSlant.draw(view, (Canvas) chain.getArg(0), pos, slant)) {
+                                    return null;
+                                }
+                            }
                             return chain.proceed();
                         });
             } catch (ReflectiveOperationException | RuntimeException error) {
@@ -453,6 +468,136 @@ public final class ColorOsModule extends XposedModule {
 
         private boolean accepts(Object detector) throws ReflectiveOperationException {
             return allowed.getBoolean(detector) && (boolean) responds.invoke(detector);
+        }
+    }
+
+    private static final class NativeSlantRenderer {
+        private final Method getBezierCalculator;
+        private final Field bezierPaint;
+        private final Field borderPaint;
+        private final Field iconPaint;
+        private final Field backIcon;
+        private final Field gestureState;
+        private final Field currentPoint;
+        private final Field screenWidth;
+        private final Field screenHeight;
+        private final Field viewOffsetX;
+        private final Field viewOffsetY;
+        private final Field configuration;
+        private final Field backIconMatrix;
+        private final Method getAnimRadius;
+        private final Method getBezierControlOffset1;
+        private final Method getBezierControlOffsetSwitch2;
+        private final Method getIconSize;
+        private final ThreadLocal<Path> scratchPath = ThreadLocal.withInitial(Path::new);
+        private final ThreadLocal<Matrix> scratchMatrix = ThreadLocal.withInitial(Matrix::new);
+
+        private NativeSlantRenderer(Class<?> navView, ClassLoader loader) throws ReflectiveOperationException {
+            getBezierCalculator = Reflect.method(navView, "getBezierCalculator");
+            bezierPaint = Reflect.field(navView, "bezierPaint");
+            borderPaint = Reflect.field(navView, "borderPaint");
+            iconPaint = Reflect.field(navView, "iconPaint");
+            backIcon = Reflect.field(navView, "backIcon");
+            gestureState = Reflect.field(navView, "gestureState");
+
+            Class<?> calculator = Class.forName(
+                    "com.oplus.systemui.navigationbar.gesture.sidegesture.view.animcalculator.BaseBezierCalculator",
+                    false, loader);
+            currentPoint = Reflect.field(calculator, "currentPoint");
+            screenWidth = Reflect.field(calculator, "screenWidth");
+            screenHeight = Reflect.field(calculator, "screenHeight");
+            viewOffsetX = Reflect.field(calculator, "viewOffsetX");
+            viewOffsetY = Reflect.field(calculator, "viewOffsetY");
+            configuration = Reflect.field(calculator, "configuration");
+            backIconMatrix = Reflect.field(calculator, "backIconMatrix");
+
+            Class<?> configType = configuration.getType();
+            getAnimRadius = Reflect.method(configType, "getAnimRadius");
+            getBezierControlOffset1 = Reflect.method(configType, "getBezierControlOffset1");
+            getBezierControlOffsetSwitch2 = Reflect.method(configType, "getBezierControlOffsetSwitch2");
+            getIconSize = Reflect.method(configType, "getIconSize");
+        }
+
+        static NativeSlantRenderer tryCreate(Class<?> navView, ClassLoader loader) {
+            try {
+                return new NativeSlantRenderer(navView, loader);
+            } catch (ReflectiveOperationException | RuntimeException error) {
+                Log.w(TAG, "Cannot initialize native slant animation enhancer", error);
+                return null;
+            }
+        }
+
+        boolean draw(View view, Canvas canvas, int pos, SideSwipeFeedback.NativeSlantState state) {
+            state.step(view);
+            float displayAngle = state.displayAngle;
+            float displayScale = state.displayScale;
+            if (Math.abs(displayAngle) < 0.05f && Math.abs(displayScale - 1f) < 0.005f) {
+                return false;
+            }
+            try {
+                Object calc = getBezierCalculator.invoke(view);
+                if (calc == null) return false;
+                PointF point = (PointF) currentPoint.get(calc);
+                Object config = configuration.get(calc);
+                if (point == null || config == null) return false;
+
+                int width = screenWidth.getInt(calc);
+                int height = screenHeight.getInt(calc);
+                int offsetX = viewOffsetX.getInt(calc);
+                int offsetY = viewOffsetY.getInt(calc);
+                float animRadius = (int) getAnimRadius.invoke(config);
+                float offset1 = (int) getBezierControlOffset1.invoke(config);
+                float offset2 = (int) getBezierControlOffsetSwitch2.invoke(config);
+
+                float edgeX = pos == 0 ? 0f : width;
+                float reach = Math.max(0f, pos == 0 ? point.x : width - point.x);
+                float clampedDeg = Math.max(-55f, Math.min(55f, displayAngle));
+                float sinA = (float) Math.sin(Math.toRadians(clampedDeg));
+                float baseShiftY = Math.max(-animRadius * 0.42f,
+                        Math.min(animRadius * 0.42f, -reach * sinA * 0.9f));
+                float maxBaseY = Math.max(animRadius, height - animRadius);
+                float baseY = Math.max(animRadius, Math.min(maxBaseY, point.y + baseShiftY));
+                float upperOffset2 = offset2 * (1f + 0.14f * sinA);
+                float lowerOffset2 = offset2 * (1f - 0.14f * sinA);
+
+                float localEdgeX = edgeX - offsetX;
+                float localTipX = point.x - offsetX;
+                float localTipY = point.y - offsetY;
+                float localBaseY = baseY - offsetY;
+
+                Path path = scratchPath.get();
+                path.reset();
+                path.moveTo(localEdgeX, localBaseY - animRadius);
+                path.cubicTo(localEdgeX, localBaseY - (animRadius - offset1),
+                        localTipX, localTipY - upperOffset2,
+                        localTipX, localTipY);
+                path.cubicTo(localTipX, localTipY + lowerOffset2,
+                        localEdgeX, localBaseY + (animRadius - offset1),
+                        localEdgeX, localBaseY + animRadius);
+
+                Paint fill = (Paint) bezierPaint.get(view);
+                Paint border = (Paint) borderPaint.get(view);
+                if (fill != null) canvas.drawPath(path, fill);
+                if (border != null) canvas.drawPath(path, border);
+
+                int gState = gestureState.getInt(view);
+                Bitmap icon = (Bitmap) backIcon.get(view);
+                if ((gState == 2 || gState == 1) && icon != null && !icon.isRecycled()) {
+                    Matrix origMatrix = (Matrix) backIconMatrix.get(calc);
+                    Paint iPaint = (Paint) iconPaint.get(view);
+                    if (origMatrix != null && iPaint != null) {
+                        float halfIcon = ((int) getIconSize.invoke(config)) / 2f;
+                        Matrix matrix = scratchMatrix.get();
+                        matrix.set(origMatrix);
+                        matrix.preScale(displayScale, displayScale, halfIcon, halfIcon);
+                        matrix.preRotate(pos == 0 ? displayAngle : -displayAngle, halfIcon, halfIcon);
+                        canvas.drawBitmap(icon, matrix, iPaint);
+                    }
+                }
+                return true;
+            } catch (ReflectiveOperationException | RuntimeException error) {
+                return false;
+            }
         }
     }
 }
