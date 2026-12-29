@@ -63,6 +63,10 @@ final class CornerRegionPreview extends View {
         float top = screen.bottom - regionHeightDp * scale;
         canvas.drawRect(screen.left, top, screen.left + width, screen.bottom, paint);
         canvas.drawRect(screen.right - width, top, screen.right, screen.bottom, paint);
+        float bottomWidth = Math.max(regionWidthDp, Math.min(regionHeightDp, screenWidthDp * 0.25f)) * scale;
+        float bottomTop = screen.bottom - 50f * scale;
+        canvas.drawRect(screen.left, bottomTop, screen.left + bottomWidth, screen.bottom, paint);
+        canvas.drawRect(screen.right - bottomWidth, bottomTop, screen.right, screen.bottom, paint);
 
         paint.setColor(outlineColor);
         float center = screen.centerX();

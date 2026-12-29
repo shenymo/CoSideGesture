@@ -6,6 +6,7 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.res.Configuration;
 import android.content.res.ColorStateList;
+import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
@@ -60,6 +61,11 @@ public final class RecentTaskSwitcher {
         thread.setDaemon(true);
         return thread;
     });
+    private static final ExecutorService ICON_WORKER = Executors.newSingleThreadExecutor(runnable -> {
+        Thread thread = new Thread(runnable, "RecentTaskIcons");
+        thread.setDaemon(true);
+        return thread;
+    });
     private static final LruCache<String, AppMetadata> APP_METADATA = new LruCache<>(64);
     private static Popup active;
 
@@ -73,9 +79,9 @@ public final class RecentTaskSwitcher {
 
     private static final class AppMetadata {
         final String label;
-        final Drawable icon;
+        final Bitmap icon;
 
-        AppMetadata(String label, Drawable icon) {
+        AppMetadata(String label, Bitmap icon) {
             this.label = label;
             this.icon = icon;
         }
@@ -84,7 +90,7 @@ public final class RecentTaskSwitcher {
     private static final class TaskEntry {
         RecentTaskCard card;
         String label;
-        Drawable icon;
+        Bitmap icon;
         boolean metadataLoaded;
         boolean metadataLoading;
         TaskEntry(RecentTaskCard card) {
@@ -140,6 +146,7 @@ public final class RecentTaskSwitcher {
         private boolean visible;
         private WindowManager.LayoutParams windowParams;
         private boolean closing;
+        private boolean animatingIn;
         private boolean closingAll;
         private PendingTaskRemoval pendingTaskRemoval;
         private boolean loading;
@@ -149,11 +156,23 @@ public final class RecentTaskSwitcher {
         private List<AppMetadata> pendingMetadata;
         private int taskLoadId;
         private final Map<Integer, Drawable.ConstantState> moduleIconStates = new HashMap<>();
+        private final Drawable defaultAppIcon;
+        private final String longPressLockTip;
+        private final String openFloatingTip;
+        private final String lockedDesc;
+        private final String lockedTip;
+        private final String closeTaskDesc;
         private final TaskAdapter adapter = new TaskAdapter();
 
         Popup(Context context, Context moduleContext) {
             this.context = context;
             this.moduleContext = moduleContext;
+            defaultAppIcon = context.getDrawable(android.R.drawable.sym_def_app_icon);
+            longPressLockTip = moduleContext.getString(R.string.hk_ts_long_press_lock);
+            openFloatingTip = moduleContext.getString(R.string.hk_ts_open_floating);
+            lockedDesc = moduleContext.getString(R.string.hk_ts_app_locked_desc);
+            lockedTip = moduleContext.getString(R.string.hk_ts_locked);
+            closeTaskDesc = moduleContext.getString(R.string.hk_ts_close_task);
             tasks = new ColorOsTasks(context);
             lockedApps = tasks.lockedApps();
             darkMode = (context.getResources().getConfiguration().uiMode
@@ -209,7 +228,7 @@ public final class RecentTaskSwitcher {
             rows.setAdapter(adapter);
             rows.setItemAnimator(null);
             rows.setHasFixedSize(true);
-            rows.setItemViewCacheSize(4);
+            rows.setItemViewCacheSize(8);
             rows.setVerticalScrollBarEnabled(false);
             rows.setOverScrollMode(View.OVER_SCROLL_NEVER);
             rows.addOnScrollListener(new RecyclerView.OnScrollListener() {
@@ -371,15 +390,20 @@ public final class RecentTaskSwitcher {
         private void alignToGestureAnchor() {
             if (!attached || root.getHeight() <= 0 || panel.getHeight() <= 0) return;
             FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) panel.getLayoutParams();
-            params.gravity = Gravity.TOP | (fromLeft ? Gravity.LEFT : Gravity.RIGHT);
+            int targetGravity = Gravity.TOP | (fromLeft ? Gravity.LEFT : Gravity.RIGHT);
             int maxTop = Math.max(0, root.getHeight() - panel.getHeight());
-            params.topMargin = Math.max(0, Math.min(maxTop,
+            int targetTop = Math.max(0, Math.min(maxTop,
                     Math.round(anchorY - panel.getHeight() / 2f)));
-            panel.setLayoutParams(params);
+            if (params.gravity != targetGravity || params.topMargin != targetTop) {
+                params.gravity = targetGravity;
+                params.topMargin = targetTop;
+                panel.setLayoutParams(params);
+            }
         }
 
         private void animateIn() {
             if (!attached) return;
+            animatingIn = true;
             panel.setPivotX(fromLeft ? 0f : panel.getWidth());
             panel.setPivotY(Math.max(0f, Math.min(panel.getHeight(), anchorY - panel.getTop())));
             panel.setScaleX(0.08f);
@@ -389,6 +413,11 @@ public final class RecentTaskSwitcher {
             panelBlur.start();
             panel.animate().scaleX(1f).scaleY(1f).alpha(1f).translationX(0f)
                     .setDuration(320L).setInterpolator(new PathInterpolator(0.4f, 0f, 0.6f, 1f))
+                    .withLayer()
+                    .withEndAction(() -> {
+                        animatingIn = false;
+                        applyPendingUpdatesOnIdle();
+                    })
                     .start();
         }
 
@@ -425,11 +454,7 @@ public final class RecentTaskSwitcher {
                     cards = tasks.recentTasks();
                     metadataList = new ArrayList<>(cards.size());
                     for (int i = 0; i < cards.size(); i++) {
-                        AppMetadata metadata = null;
-                        try {
-                            metadata = appMetadata(context, cards.get(i));
-                        } catch (Exception ignored) { }
-                        metadataList.add(metadata);
+                        metadataList.add(readCachedMetadata(cards.get(i)));
                     }
                 } catch (Exception error) {
                     Log.w(TAG, "Cannot load recent tasks", error);
@@ -447,7 +472,8 @@ public final class RecentTaskSwitcher {
                     pendingMetadata = metadataList;
                     if (pendingTaskRemoval != null || closingAll) return;
                     if (isCurrent()) {
-                        if (!hasSnapshot || (rows.getScrollState() == RecyclerView.SCROLL_STATE_IDLE
+                        if (!hasSnapshot || (!animatingIn
+                                && rows.getScrollState() == RecyclerView.SCROLL_STATE_IDLE
                                 && !rows.isComputingLayout())) {
                             applyPendingTasks();
                             updateListState();
@@ -461,7 +487,7 @@ public final class RecentTaskSwitcher {
         }
 
         private void applyPendingUpdatesOnIdle() {
-            if (!isCurrent() || pendingTaskRemoval != null || closingAll) return;
+            if (!isCurrent() || animatingIn || pendingTaskRemoval != null || closingAll) return;
             if (rows.getScrollState() != RecyclerView.SCROLL_STATE_IDLE) return;
             if (rows.isComputingLayout()) {
                 rows.post(this::applyPendingUpdatesOnIdle);
@@ -611,9 +637,21 @@ public final class RecentTaskSwitcher {
                             android.os.UserHandle.getUserHandleForUid(card.userId * 100000));
                 } catch (Exception ignored) { }
             }
-            AppMetadata metadata = new AppMetadata(label, icon);
+            Bitmap bitmap = rasterizeIcon(icon);
+            AppMetadata metadata = new AppMetadata(label, bitmap);
             synchronized (APP_METADATA) { APP_METADATA.put(key, metadata); }
             return metadata;
+        }
+
+        private Bitmap rasterizeIcon(Drawable drawable) {
+            if (drawable == null) return null;
+            int size = Math.max(1, dp(TASK_ICON_DP));
+            Bitmap bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
+            bitmap.setDensity(context.getResources().getDisplayMetrics().densityDpi);
+            Canvas canvas = new Canvas(bitmap);
+            drawable.setBounds(0, 0, size, size);
+            drawable.draw(canvas);
+            return bitmap;
         }
 
         private boolean isCurrent() {
@@ -636,15 +674,11 @@ public final class RecentTaskSwitcher {
         }
 
         private final class TaskViewHolder extends RecyclerView.ViewHolder {
-            final LinearLayout row = new LinearLayout(context);
+            final LinearLayout row;
             final TextView name = new TextView(context);
             final ImageView icon = new ImageView(context);
-            final FrameLayout nameSlot = new FrameLayout(context);
-            final FrameLayout iconSlot = new FrameLayout(context);
             final ImageButton actionButton = new ImageButton(context);
             final ImageButton miniWindow = new ImageButton(context);
-            final FrameLayout actionSlot = new FrameLayout(context);
-            final FrameLayout miniWindowSlot = new FrameLayout(context);
             TaskEntry entry;
             boolean arranged;
             boolean arrangedFromLeft;
@@ -654,13 +688,11 @@ public final class RecentTaskSwitcher {
 
             TaskViewHolder() {
                 super(new LinearLayout(context));
-                LinearLayout itemContainer = (LinearLayout) itemView;
-                itemContainer.setOrientation(LinearLayout.VERTICAL);
-                itemContainer.setLayoutParams(new RecyclerView.LayoutParams(
-                        RecyclerView.LayoutParams.MATCH_PARENT, dp(ROW_HEIGHT_DP)));
+                row = (LinearLayout) itemView;
+                row.setOrientation(LinearLayout.HORIZONTAL);
                 row.setGravity(Gravity.CENTER_VERTICAL);
-                row.setLayoutParams(new LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.MATCH_PARENT, dp(ROW_HEIGHT_DP)));
+                row.setLayoutParams(new RecyclerView.LayoutParams(
+                        RecyclerView.LayoutParams.MATCH_PARENT, dp(ROW_HEIGHT_DP)));
                 row.setMinimumHeight(dp(ROW_HEIGHT_DP));
                 row.setBackground(new RippleDrawable(
                         ColorStateList.valueOf(paletteColor(0x22287a78, 0x2877c6c1)), null, null));
@@ -670,41 +702,27 @@ public final class RecentTaskSwitcher {
                 name.setGravity(Gravity.LEFT | Gravity.CENTER_VERTICAL);
                 name.setMinHeight(0);
                 name.setPadding(dp(4), 0, dp(4), 0);
-                name.setTooltipText(moduleContext.getString(R.string.hk_ts_long_press_lock));
-                nameSlot.setMinimumWidth(0);
-                nameSlot.setMinimumHeight(0);
-                nameSlot.addView(name,
-                        new FrameLayout.LayoutParams(-1, dp(TASK_CONTENT_HEIGHT_DP), Gravity.CENTER));
-                icon.setImageResource(android.R.drawable.sym_def_app_icon);
+                name.setTooltipText(longPressLockTip);
+                icon.setImageDrawable(defaultAppIcon);
                 icon.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
                 icon.setMinimumWidth(0);
                 icon.setMinimumHeight(0);
-                iconSlot.addView(icon,
-                        new FrameLayout.LayoutParams(dp(TASK_ICON_DP), dp(TASK_ICON_DP), Gravity.CENTER));
+                int iconPad = (dp(TASK_SLOT_DP) - dp(TASK_ICON_DP)) / 2;
+                icon.setPadding(iconPad, 0, iconPad, 0);
                 actionButton.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
                 actionButton.setMinimumWidth(0);
                 actionButton.setMinimumHeight(0);
                 actionButton.setPadding(dp(5), dp(5), dp(5), dp(5));
                 actionButton.setBackground(new RippleDrawable(
                         ColorStateList.valueOf(paletteColor(0x243a8885, 0x3877c6c1)), null, null));
-                actionSlot.addView(actionButton,
-                        new FrameLayout.LayoutParams(dp(TASK_SLOT_DP), dp(TASK_SLOT_DP), Gravity.CENTER));
-                actionSlot.setMinimumWidth(0);
-                actionSlot.setMinimumHeight(0);
-                iconSlot.setMinimumWidth(0);
-                iconSlot.setMinimumHeight(0);
                 miniWindow.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
                 miniWindow.setMinimumWidth(0);
                 miniWindow.setMinimumHeight(0);
                 miniWindow.setPadding(dp(5), dp(5), dp(5), dp(5));
-                miniWindow.setTooltipText(moduleContext.getString(R.string.hk_ts_open_floating));
+                miniWindow.setTooltipText(openFloatingTip);
                 miniWindow.setBackground(new RippleDrawable(
                         ColorStateList.valueOf(paletteColor(0x18000000, 0x20ffffff)), null, null));
                 setModuleIcon(miniWindow, R.drawable.ic_task_window, android.R.drawable.ic_menu_view);
-                miniWindowSlot.setMinimumWidth(0);
-                miniWindowSlot.setMinimumHeight(0);
-                miniWindowSlot.addView(miniWindow,
-                        new FrameLayout.LayoutParams(dp(TASK_SLOT_DP), dp(TASK_SLOT_DP), Gravity.CENTER));
                 applyHolderTheme(this);
                 setButtonFeedback(actionButton);
                 setButtonFeedback(miniWindow);
@@ -726,7 +744,6 @@ public final class RecentTaskSwitcher {
                     activate(entry.card);
                 });
                 name.setOnClickListener(view -> row.performClick());
-                itemContainer.addView(row);
             }
         }
 
@@ -777,37 +794,40 @@ public final class RecentTaskSwitcher {
                     applyHolderTheme(holder);
                 }
                 holder.name.setText(entry.label);
-                holder.icon.setImageDrawable(entry.icon == null
-                        ? context.getDrawable(android.R.drawable.sym_def_app_icon) : entry.icon);
+                if (entry.icon != null) {
+                    holder.icon.setImageBitmap(entry.icon);
+                } else {
+                    holder.icon.setImageDrawable(defaultAppIcon);
+                }
                 boolean locked = isLocked(entry.card);
                 if (!holder.hasBoundAction || holder.boundLocked != locked) {
                     setActionIcon(holder.actionButton, locked);
                     holder.hasBoundAction = true;
                     holder.boundLocked = locked;
                 }
-                holder.miniWindow.setContentDescription(moduleContext.getString(R.string.hk_ts_open_floating_app, entry.label));
+                holder.miniWindow.setContentDescription(openFloatingTip);
                 if (!holder.arranged || holder.arrangedFromLeft != fromLeft) {
                     holder.arranged = true;
                     holder.arrangedFromLeft = fromLeft;
                     holder.row.removeAllViews();
                     if (fromLeft) {
-                        holder.row.addView(holder.miniWindowSlot,
+                        holder.row.addView(holder.miniWindow,
+                                new LinearLayout.LayoutParams(dp(TASK_SLOT_DP), dp(TASK_SLOT_DP)));
+                        holder.row.addView(holder.icon,
                                 new LinearLayout.LayoutParams(dp(TASK_SLOT_DP), dp(TASK_CONTENT_HEIGHT_DP)));
-                        holder.row.addView(holder.iconSlot,
-                                new LinearLayout.LayoutParams(dp(TASK_SLOT_DP), dp(TASK_CONTENT_HEIGHT_DP)));
-                        holder.row.addView(holder.nameSlot,
+                        holder.row.addView(holder.name,
                                 new LinearLayout.LayoutParams(0, dp(TASK_CONTENT_HEIGHT_DP), 1f));
-                        holder.row.addView(holder.actionSlot,
-                                new LinearLayout.LayoutParams(dp(TASK_SLOT_DP), dp(TASK_CONTENT_HEIGHT_DP)));
+                        holder.row.addView(holder.actionButton,
+                                new LinearLayout.LayoutParams(dp(TASK_SLOT_DP), dp(TASK_SLOT_DP)));
                     } else {
-                        holder.row.addView(holder.actionSlot,
+                        holder.row.addView(holder.actionButton,
+                                new LinearLayout.LayoutParams(dp(TASK_SLOT_DP), dp(TASK_SLOT_DP)));
+                        holder.row.addView(holder.icon,
                                 new LinearLayout.LayoutParams(dp(TASK_SLOT_DP), dp(TASK_CONTENT_HEIGHT_DP)));
-                        holder.row.addView(holder.iconSlot,
-                                new LinearLayout.LayoutParams(dp(TASK_SLOT_DP), dp(TASK_CONTENT_HEIGHT_DP)));
-                        holder.row.addView(holder.nameSlot,
+                        holder.row.addView(holder.name,
                                 new LinearLayout.LayoutParams(0, dp(TASK_CONTENT_HEIGHT_DP), 1f));
-                        holder.row.addView(holder.miniWindowSlot,
-                                new LinearLayout.LayoutParams(dp(TASK_SLOT_DP), dp(TASK_CONTENT_HEIGHT_DP)));
+                        holder.row.addView(holder.miniWindow,
+                                new LinearLayout.LayoutParams(dp(TASK_SLOT_DP), dp(TASK_SLOT_DP)));
                     }
                 }
                 if (!entry.metadataLoaded) {
@@ -826,7 +846,7 @@ public final class RecentTaskSwitcher {
         private void requestMetadata(TaskEntry entry) {
             if (!isCurrent() || entry.metadataLoaded || entry.metadataLoading) return;
             entry.metadataLoading = true;
-            WORKER.execute(() -> {
+            ICON_WORKER.execute(() -> {
                 AppMetadata metadata = appMetadata(context, entry.card);
                 MAIN.post(() -> {
                     entry.metadataLoading = false;
@@ -841,10 +861,11 @@ public final class RecentTaskSwitcher {
                             TaskViewHolder taskHolder = (TaskViewHolder) holder;
                             if (taskHolder.entry == entry) {
                                 taskHolder.name.setText(entry.label);
-                                taskHolder.icon.setImageDrawable(entry.icon == null
-                                        ? context.getDrawable(android.R.drawable.sym_def_app_icon)
-                                        : entry.icon);
-                                taskHolder.miniWindow.setContentDescription(moduleContext.getString(R.string.hk_ts_open_floating_app, entry.label));
+                                if (entry.icon != null) {
+                                    taskHolder.icon.setImageBitmap(entry.icon);
+                                } else {
+                                    taskHolder.icon.setImageDrawable(defaultAppIcon);
+                                }
                             }
                         }
                     } else if (index >= 0) {
@@ -939,12 +960,12 @@ public final class RecentTaskSwitcher {
             int resource;
             if (locked) {
                 resource = R.drawable.ic_task_lock;
-                button.setContentDescription(moduleContext.getString(R.string.hk_ts_app_locked_desc));
-                button.setTooltipText(moduleContext.getString(R.string.hk_ts_locked));
+                button.setContentDescription(lockedDesc);
+                button.setTooltipText(lockedTip);
             } else {
                 resource = R.drawable.ic_task_close;
-                button.setContentDescription(moduleContext.getString(R.string.hk_ts_close_task));
-                button.setTooltipText(moduleContext.getString(R.string.hk_ts_close_task));
+                button.setContentDescription(closeTaskDesc);
+                button.setTooltipText(closeTaskDesc);
             }
             setModuleIcon(button, resource, android.R.drawable.ic_menu_close_clear_cancel);
         }
@@ -1129,6 +1150,7 @@ public final class RecentTaskSwitcher {
         private void close() {
             if (!visible || closing) return;
             closing = true;
+            animatingIn = false;
             panel.removeCallbacks(showAnimation);
             panel.animate().withEndAction(null).cancel();
             panel.setPivotX(fromLeft ? 0f : panel.getWidth());
@@ -1136,10 +1158,12 @@ public final class RecentTaskSwitcher {
             panel.animate().scaleX(0.08f).scaleY(0.28f).alpha(0.9f)
                     .translationX(fromLeft ? -dp(14) : dp(14)).setDuration(240L)
                     .setInterpolator(new PathInterpolator(0.4f, 0f, 0.6f, 1f))
+                    .withLayer()
                     .withEndAction(this::finishClose).start();
         }
 
         private void closeImmediately() {
+            animatingIn = false;
             panel.removeCallbacks(showAnimation);
             panel.animate().withEndAction(null).cancel();
             if (attached) finishClose();
@@ -1148,6 +1172,7 @@ public final class RecentTaskSwitcher {
         private void finishClose() {
             visible = false;
             closing = false;
+            animatingIn = false;
             panel.removeCallbacks(showAnimation);
             panel.animate().withEndAction(null).cancel();
             rows.stopScroll();

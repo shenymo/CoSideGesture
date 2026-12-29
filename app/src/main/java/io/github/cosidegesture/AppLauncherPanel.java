@@ -828,7 +828,12 @@ public final class AppLauncherPanel {
                     if (loaded != null && currentGeneration) {
                         iconCache.put(entry, loaded);
                         int position = adapter.indexOf(entry);
-                        if (isCurrent() && position >= 0) adapter.notifyItemChanged(position);
+                        if (isCurrent() && position >= 0) {
+                            RecyclerView.ViewHolder holder = resultGrid.findViewHolderForAdapterPosition(position);
+                            if (holder instanceof AppHolder appHolder && appHolder.entry == entry) {
+                                appHolder.icon.setImageBitmap(loaded);
+                            }
+                        }
                     }
                 });
             });
@@ -930,12 +935,22 @@ public final class AppLauncherPanel {
                     Object tag = view.getTag();
                     if (tag instanceof float[]) {
                         float[] down = (float[]) tag;
-                        if (Math.abs(event.getX() - down[0]) > down[2]
-                                || Math.abs(event.getY() - down[1]) > down[2]
-                                || event.getX() < 0 || event.getY() < 0
-                                || event.getX() > view.getWidth() || event.getY() > view.getHeight()) {
+                        float moveSlop = down[2];
+                        boolean movedBeyondSlop = Math.abs(event.getX() - down[0]) > moveSlop
+                                || Math.abs(event.getY() - down[1]) > moveSlop;
+                        boolean outsideBounds = event.getX() < -moveSlop || event.getY() < -moveSlop
+                                || event.getX() > view.getWidth() + moveSlop
+                                || event.getY() > view.getHeight() + moveSlop;
+                        if (outsideBounds) {
                             holdCanceled = true;
                             cancelHold();
+                        } else if (movedBeyondSlop && !holdTriggered && holdRunnable != null) {
+                            MAIN.removeCallbacks(holdRunnable);
+                            holdRunnable = null;
+                            if (holdIcon != null) {
+                                holdIcon.animate().cancel();
+                                holdIcon.animate().scaleX(1f).scaleY(1f).setDuration(100L).start();
+                            }
                         }
                     }
                     return true;
@@ -982,20 +997,23 @@ public final class AppLauncherPanel {
 
         private void launchEntry(AppEntry entry, View target) {
             HapticFeedbackUtils.perform(context, target, HapticFeedbackConstants.CONTEXT_CLICK);
-            closeImmediately();
             LAUNCH_WORKER.execute(() -> {
                 try {
                     if (entry.isShortcut()) {
                         context.getSystemService(LauncherApps.class).startShortcut(
                                 entry.packageName, entry.shortcutId,
-                                null, null, entry.user);
+                                null, SystemActions.launchOptions(), entry.user);
                     } else {
                         SystemActions.launchMainActivity(context, entry.component, entry.user);
                     }
+                    MAIN.post(this::closeImmediately);
                 } catch (ReflectiveOperationException | RuntimeException error) {
                     Log.w(TAG, "Cannot launch " + entry.packageName, error);
-                    MAIN.post(() -> Toast.makeText(context, moduleContext.getString(
-                            R.string.hk_ws_cannot_open_app), Toast.LENGTH_SHORT).show());
+                    MAIN.post(() -> {
+                        closeImmediately();
+                        Toast.makeText(context, moduleContext.getString(
+                                R.string.hk_ws_cannot_open_app), Toast.LENGTH_SHORT).show();
+                    });
                 }
             });
         }

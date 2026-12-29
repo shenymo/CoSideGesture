@@ -168,7 +168,9 @@ public final class ColorOsModule extends XposedModule {
             boolean commit = canClaim && (terminal || !gesture.atReleaseOnly());
             if (gesture.standalone) {
                 if (!terminal && !gesture.pilfered
-                        && (gesture.isCorner() ? gesture.movedInCorner(gesture.touchSlop / 2f) : canClaim)) {
+                        && (gesture.isCorner()
+                                ? gesture.movedInCorner(gesture.touchSlop / 2f)
+                                : (canClaim || gesture.movedInward(gesture.touchSlop / 2f)))) {
                     gesture.pilfered = pilfer(chain);
                 }
                 if (terminal || (commit && gesture.pilfered)) {
@@ -230,19 +232,21 @@ public final class ColorOsModule extends XposedModule {
             boolean left = x <= (int) leftWidth.invoke(config);
             boolean edge = left || x >= size.x - (int) rightWidth.invoke(config);
             float density = ui.getResources().getDisplayMetrics().density;
+            float bottomGestureTop = size.y - Math.max((int) bottomHeight.invoke(config), 50 * density);
             boolean cornerLeft = x < size.x / 2f;
             float cornerWidth = prefs.getInt(Settings.CORNER_WIDTH, Settings.DEFAULT_CORNER_WIDTH)
                     * density;
             float cornerHeight = prefs.getInt(Settings.CORNER_HEIGHT, Settings.DEFAULT_CORNER_HEIGHT)
                     * density;
+            float edgeDist = cornerLeft ? x : size.x - x;
+            float cornerBottomWidth = Math.max(cornerWidth, Math.min(cornerHeight, size.x * 0.25f));
             boolean corner = prefs.getBoolean(Settings.CORNERS, false)
-                    && y >= size.y - cornerHeight
-                    && (cornerLeft ? x : size.x - x) < cornerWidth;
+                    && ((y >= size.y - cornerHeight && edgeDist < cornerWidth)
+                        || (y >= bottomGestureTop && edgeDist < cornerBottomWidth));
             if ((!edge && !corner)
                     || ui.getSystemService(KeyguardManager.class).isKeyguardLocked()) {
                 return chain.proceed();
             }
-            float bottomGestureTop = size.y - Math.max((int) bottomHeight.invoke(config), 50 * density);
             Object handler = ((Map<?, ?>) chain.getArg(1)).get(0);
             if (corner && handler != null) {
                 Gesture gesture = new Gesture(ui, prefs, event, cornerLeft, true, true);
@@ -264,7 +268,10 @@ public final class ColorOsModule extends XposedModule {
                     begin(detector, new Gesture(ui, prefs, event, side.getBoolean(detector), false, false));
                 } else if (homeEdge) {
                     Gesture gesture = new Gesture(ui, prefs, event, left, false, true);
-                    if (gesture.hasBindings()) begin(detector, gesture);
+                    if (gesture.hasBindings()) {
+                        setBatchingEnabled.invoke(handler, false);
+                        begin(detector, gesture);
+                    }
                 }
             }
             return result;

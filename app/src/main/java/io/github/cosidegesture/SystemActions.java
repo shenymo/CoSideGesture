@@ -1,10 +1,12 @@
 package io.github.cosidegesture;
 
 import android.app.ActivityManager;
+import android.app.ActivityOptions;
 import android.app.AlertDialog;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.LauncherApps;
 import android.content.pm.ResolveInfo;
 import android.hardware.camera2.CameraCharacteristics;
 import android.hardware.camera2.CameraManager;
@@ -145,19 +147,56 @@ final class SystemActions {
     }
 
     private static ActivityManager.RunningTaskInfo foregroundTask(Context context) {
-        var tasks = context.getSystemService(ActivityManager.class).getRunningTasks(1);
-        return tasks.isEmpty() ? null : tasks.get(0);
+        var tasks = context.getSystemService(ActivityManager.class).getRunningTasks(5);
+        if (tasks.isEmpty()) return null;
+        ActivityManager.RunningTaskInfo firstOnPrimary = null;
+        for (ActivityManager.RunningTaskInfo task : tasks) {
+            try {
+                int displayId = Reflect.field(task.getClass(), "displayId").getInt(task);
+                if (displayId != 0) continue;
+                if (firstOnPrimary == null) firstOnPrimary = task;
+                if (task.isVisible()) return task;
+            } catch (ReflectiveOperationException ignored) {
+                return tasks.get(0);
+            }
+        }
+        return firstOnPrimary != null ? firstOnPrimary : tasks.get(0);
+    }
+
+    static Bundle launchOptions() {
+        ActivityOptions options = ActivityOptions.makeBasic();
+        options.setLaunchDisplayId(0);
+        try {
+            Reflect.method(ActivityOptions.class, "setPendingIntentBackgroundActivityStartMode", int.class)
+                    .invoke(options, 1);
+        } catch (ReflectiveOperationException | RuntimeException ignored) { }
+        return options.toBundle();
     }
 
     static void launchMainActivity(Context context, ComponentName component, UserHandle user)
             throws ReflectiveOperationException {
+        Bundle options = launchOptions();
+        LauncherApps launcherApps = context.getSystemService(LauncherApps.class);
+        if (launcherApps != null) {
+            try {
+                launcherApps.startMainActivity(component, user, null, options);
+                return;
+            } catch (RuntimeException error) {
+                Log.w(TAG, "LauncherApps.startMainActivity failed for " + component + ", falling back", error);
+            }
+        }
         Intent intent = Intent.makeMainActivity(component)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
         if (Process.myUserHandle().equals(user)) {
-            context.startActivity(intent);
+            context.startActivity(intent, options);
         } else {
-            Reflect.method(Context.class, "startActivityAsUser", Intent.class, UserHandle.class)
-                    .invoke(context, intent, user);
+            try {
+                Reflect.method(Context.class, "startActivityAsUser", Intent.class, Bundle.class, UserHandle.class)
+                        .invoke(context, intent, options, user);
+            } catch (NoSuchMethodException ignored) {
+                Reflect.method(Context.class, "startActivityAsUser", Intent.class, UserHandle.class)
+                        .invoke(context, intent, user);
+            }
         }
     }
 

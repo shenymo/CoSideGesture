@@ -84,7 +84,7 @@ final class Gesture {
         downAngle = prefs.getInt(SettingsStore.KEY_ASSISTANT_GESTURE_DOWN_ANGLE,
                 prefs.getInt(Settings.DOWN_ANGLE, 24) * 10) / 10f;
         float minimumVertical = prefs.getInt(SettingsStore.KEY_ASSISTANT_GESTURE_MIN_VERTICAL_DP, 24);
-        state.begin(down.getX(), down.getY(), nearDistance, 12 * density, left,
+        state.begin(down.getX(), down.getY(), nearDistance, (corner ? 48 : 12) * density, left,
                 upAngle, downAngle, minimumVertical * density);
         int[][] actions = corner ? SettingsStore.readCornerGestureActions(prefs, true)
                 : fan ? SettingsStore.readSideGestureFanActions(prefs)
@@ -162,6 +162,12 @@ final class Gesture {
     boolean movedInCorner(float distance) {
         return state.isTracking()
                 && (state.inwardDistance() >= distance || state.verticalDelta() <= -distance);
+    }
+
+    boolean movedInward(float distance) {
+        return state.isTracking()
+                && state.inwardDistance() >= distance
+                && state.inwardDistance() >= Math.abs(state.verticalDelta()) * 0.5f;
     }
 
     boolean isLeft() {

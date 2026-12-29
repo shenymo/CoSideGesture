@@ -48,7 +48,7 @@ final class SideSwipeFeedback {
         main.post(() -> {
             if (current != gesture) return;
             if (haptic) HapticFeedbackUtils.perform(context, null, HapticFeedbackConstants.CONTEXT_CLICK);
-            if (!ending && !attachAttempted && moved) {
+            if (!gesture.isCorner() && !ending && !attachAttempted && moved) {
                 attachAttempted = true;
                 attach(context, gesture);
             }

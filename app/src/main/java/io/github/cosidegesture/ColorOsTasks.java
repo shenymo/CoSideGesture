@@ -15,6 +15,13 @@ import java.util.List;
 import java.util.Set;
 
 final class ColorOsTasks {
+    private static java.lang.reflect.Method sGetRecentTasks;
+    private static java.lang.reflect.Method sRemoveTask;
+    private static java.lang.reflect.Method sGetCurrentUser;
+    private static java.lang.reflect.Method sActivityType;
+    private static java.lang.reflect.Method sGetUserId;
+    private static java.lang.reflect.Field sUserId;
+    private static java.lang.reflect.Field sDisplayId;
     private final Context context;
     private final SharedPreferences prefs;
 
@@ -35,40 +42,50 @@ final class ColorOsTasks {
         return card.lockPackageName + ":" + card.userId;
     }
 
+    private static void ensureReflection(Object service) throws ReflectiveOperationException {
+        if (sGetRecentTasks == null) {
+            sGetRecentTasks = Reflect.method(service.getClass(), "getRecentTasks",
+                    int.class, int.class, int.class);
+        }
+        if (sRemoveTask == null) {
+            sRemoveTask = Reflect.method(service.getClass(), "removeTask", int.class);
+        }
+        if (sUserId == null) sUserId = Reflect.field(TaskInfo.class, "userId");
+        if (sDisplayId == null) sDisplayId = Reflect.field(TaskInfo.class, "displayId");
+        if (sActivityType == null) sActivityType = Reflect.method(TaskInfo.class, "getActivityType");
+        if (sGetUserId == null) sGetUserId = Reflect.method(UserHandle.class, "getIdentifier");
+        if (sGetCurrentUser == null) sGetCurrentUser = Reflect.method(ActivityManager.class, "getCurrentUser");
+    }
+
     List<RecentTaskCard> recentTasks() throws ReflectiveOperationException {
         Object service = SystemActions.activityTaskService();
-        var recent = Reflect.method(service.getClass(), "getRecentTasks",
-                int.class, int.class, int.class);
-        var userId = Reflect.field(TaskInfo.class, "userId");
-        var displayId = Reflect.field(TaskInfo.class, "displayId");
-        var activityType = Reflect.method(TaskInfo.class, "getActivityType");
-        var getUserId = Reflect.method(UserHandle.class, "getIdentifier");
-        int currentUser = (int) Reflect.method(ActivityManager.class, "getCurrentUser").invoke(null);
+        ensureReflection(service);
+        int currentUser = (int) sGetCurrentUser.invoke(null);
         List<Integer> users = new ArrayList<>();
         users.add(currentUser);
         var launcher = context.getSystemService(LauncherApps.class);
         if (launcher != null) {
             for (UserHandle profile : launcher.getProfiles()) {
-                int id = (int) getUserId.invoke(profile);
+                int id = (int) sGetUserId.invoke(profile);
                 if (id != currentUser) users.add(id);
             }
         }
         List<RecentTaskCard> cards = new ArrayList<>();
         Set<Integer> seen = new HashSet<>();
         for (int user : users) {
-            Object slice = recent.invoke(service, 32, ActivityManager.RECENT_IGNORE_UNAVAILABLE, user);
+            Object slice = sGetRecentTasks.invoke(service, 32, ActivityManager.RECENT_IGNORE_UNAVAILABLE, user);
             for (Object value : (List<?>) Reflect.call(slice, "getList")) {
                 var info = (ActivityManager.RecentTaskInfo) value;
                 int id = info.persistentId >= 0 ? info.persistentId : info.taskId;
-                if (displayId.getInt(info) == 0 && (int) activityType.invoke(info) == 1) {
-                    addTask(cards, seen, info, id, userId.getInt(info));
+                if (sDisplayId.getInt(info) == 0 && (int) sActivityType.invoke(info) == 1) {
+                    addTask(cards, seen, info, id, sUserId.getInt(info));
                 }
             }
         }
         var manager = context.getSystemService(ActivityManager.class);
         for (ActivityManager.RunningTaskInfo info : manager.getRunningTasks(32)) {
-            int user = userId.getInt(info);
-            if (users.contains(user) && displayId.getInt(info) == 0 && (int) activityType.invoke(info) == 1) {
+            int user = sUserId.getInt(info);
+            if (users.contains(user) && sDisplayId.getInt(info) == 0 && (int) sActivityType.invoke(info) == 1) {
                 addTask(cards, seen, info, info.taskId, user);
             }
         }
