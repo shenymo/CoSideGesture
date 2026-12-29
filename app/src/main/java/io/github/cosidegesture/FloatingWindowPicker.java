@@ -8,19 +8,22 @@ import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.LauncherActivityInfo;
 import android.content.pm.LauncherApps;
+import android.content.res.ColorStateList;
 import android.content.res.Configuration;
 import android.content.res.Resources;
 import android.graphics.Bitmap;
-import android.graphics.BitmapShader;
 import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.LinearGradient;
 import android.graphics.Outline;
 import android.graphics.Paint;
 import android.graphics.PixelFormat;
+import android.graphics.RectF;
 import android.graphics.Shader;
-import android.graphics.drawable.AdaptiveIconDrawable;
+import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
 import android.icu.text.Transliterator;
 import android.os.Binder;
 import android.os.Build;
@@ -75,9 +78,11 @@ public final class FloatingWindowPicker {
     private static final int[] WINDOW_TYPES = {2041, 2017, 2040};
     private static final int ARC_APP_COUNT = 5;
     private static final int ARC_TOTAL_ITEMS = ARC_APP_COUNT + 1;
-    private static final int ICON_CACHE_BYTES = 6 * 1024 * 1024;
+    private static final int ICON_CACHE_BYTES = 16 * 1024 * 1024;
     private static final long CACHE_REFRESH_DELAY_MS = 300L;
-    private static final int FLYME_BLUE = 0xFF1677FF;
+    private static final int ACCENT_BLUE_LIGHT = 0xFF2374FF;
+    private static final int ACCENT_BLUE_DARK = 0xFF4C8FFF;
+    private static final float SHEET_CORNER_DP = 28f;
 
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static final Transliterator PINYIN = Transliterator.getInstance("Han-Latin; Latin-ASCII");
@@ -90,8 +95,17 @@ public final class FloatingWindowPicker {
         });
     }
 
+    private static ExecutorService workerPool(String name, int threads) {
+        java.util.concurrent.atomic.AtomicInteger seq = new java.util.concurrent.atomic.AtomicInteger(1);
+        return Executors.newFixedThreadPool(threads, runnable -> {
+            Thread thread = new Thread(runnable, name + "-" + seq.getAndIncrement());
+            thread.setDaemon(true);
+            return thread;
+        });
+    }
+
     private static final ExecutorService INDEX_WORKER = worker("CoSideFloatIndex");
-    private static final ExecutorService ICON_WORKER = worker("CoSideFloatIcons");
+    private static final ExecutorService ICON_WORKER = workerPool("CoSideFloatIcons", 3);
     private static final ExecutorService LAUNCH_WORKER = worker("CoSideFloatLaunch");
 
     private static final Object CACHE_LOCK = new Object();
@@ -243,37 +257,47 @@ public final class FloatingWindowPicker {
             return best;
         }
 
-        Bitmap renderCircularIcon(Context context, Context moduleContext, int iconPx) {
-            Drawable raw = activityInfo.getIcon(context.getResources().getDisplayMetrics().densityDpi);
+        private Drawable loadRawIcon(Context context) {
+            int densityDpi = context.getResources().getDisplayMetrics().densityDpi;
+            Drawable raw = null;
+            try {
+                raw = activityInfo.getIcon(densityDpi);
+            } catch (Throwable error) {
+                Log.w(TAG, "getIcon(densityDpi) failed for " + key, error);
+            }
+            if (raw == null) {
+                try {
+                    raw = activityInfo.getIcon(0);
+                } catch (Throwable error) {
+                    Log.w(TAG, "getIcon(0) failed for " + key, error);
+                }
+            }
+            if (raw == null) {
+                try {
+                    raw = context.getPackageManager().getActivityIcon(component);
+                } catch (Throwable ignored) { }
+            }
+            if (raw == null) {
+                try {
+                    raw = context.getPackageManager().getApplicationIcon(component.getPackageName());
+                } catch (Throwable ignored) { }
+            }
+            if (raw == null) {
+                raw = context.getDrawable(android.R.drawable.sym_def_app_icon);
+            }
+            return raw;
+        }
+
+        Bitmap renderIcon(Context context, Context moduleContext, int iconPx) {
+            Drawable raw = loadRawIcon(context);
             if (raw == null) return null;
 
-            Bitmap src = Bitmap.createBitmap(iconPx, iconPx, Bitmap.Config.ARGB_8888);
-            Canvas srcCanvas = new Canvas(src);
-            if (raw instanceof AdaptiveIconDrawable adaptive) {
-                int inset = Math.round(iconPx * 0.25f);
-                Drawable bg = adaptive.getBackground();
-                if (bg != null) {
-                    bg.setBounds(-inset, -inset, iconPx + inset, iconPx + inset);
-                    bg.draw(srcCanvas);
-                }
-                Drawable fg = adaptive.getForeground();
-                if (fg != null) {
-                    fg.setBounds(-inset, -inset, iconPx + inset, iconPx + inset);
-                    fg.draw(srcCanvas);
-                }
-            } else {
-                int bleed = Math.round(iconPx * 0.06f);
-                raw.setBounds(-bleed, -bleed, iconPx + bleed, iconPx + bleed);
-                raw.draw(srcCanvas);
-            }
-
             Bitmap out = Bitmap.createBitmap(iconPx, iconPx, Bitmap.Config.ARGB_8888);
+            out.setDensity(context.getResources().getDisplayMetrics().densityDpi);
             Canvas outCanvas = new Canvas(out);
-            Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
-            paint.setShader(new BitmapShader(src, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP));
-            float radius = iconPx / 2f;
-            outCanvas.drawCircle(radius, radius, radius, paint);
-            src.recycle();
+            Drawable drawable = raw.mutate();
+            drawable.setBounds(0, 0, iconPx, iconPx);
+            drawable.draw(outCanvas);
 
             if (user != null && !Process.myUserHandle().equals(user)) {
                 int badgeSize = Math.round(iconPx * 0.36f);
@@ -287,29 +311,74 @@ public final class FloatingWindowPicker {
         }
     }
 
-    /** Draws three crisp centered white dots inside a Flyme-blue circle. */
+    /** Draws three crisp centered white dots inside a ColorOS-style rounded-square tile. */
     private static final class MoreDotsView extends View {
         private final Paint bgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint dotPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF rect = new RectF();
+        private int lastHeight;
 
         MoreDotsView(Context context) {
             super(context);
-            bgPaint.setColor(FLYME_BLUE);
+            bgPaint.setColor(ACCENT_BLUE_LIGHT);
             dotPaint.setColor(Color.WHITE);
         }
 
         @Override protected void onDraw(Canvas canvas) {
             float w = getWidth();
             float h = getHeight();
-            float r = Math.min(w, h) / 2f;
+            if (w <= 0f || h <= 0f) return;
+            if (lastHeight != getHeight()) {
+                lastHeight = getHeight();
+                bgPaint.setShader(new LinearGradient(
+                        0f, 0f, 0f, h,
+                        0xFF3D8CFF, 0xFF1B68F5, Shader.TileMode.CLAMP));
+            }
+            float corner = Math.min(w, h) * 0.28f;
+            rect.set(0f, 0f, w, h);
+            canvas.drawRoundRect(rect, corner, corner, bgPaint);
             float cx = w / 2f;
             float cy = h / 2f;
-            canvas.drawCircle(cx, cy, r, bgPaint);
-            float dotR = r * 0.135f;
-            float spacing = r * 0.44f;
+            float r = Math.min(w, h) / 2f;
+            float dotR = r * 0.13f;
+            float spacing = r * 0.42f;
             canvas.drawCircle(cx - spacing, cy, dotR, dotPaint);
             canvas.drawCircle(cx, cy, dotR, dotPaint);
             canvas.drawCircle(cx + spacing, cy, dotR, dotPaint);
+        }
+    }
+
+    /** Crisp minimal magnifying glass icon for the ColorOS-style pill search bar. */
+    private static final class SearchIconView extends View {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+        SearchIconView(Context context, int color) {
+            super(context);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeCap(Paint.Cap.ROUND);
+            paint.setColor(color);
+        }
+
+        void setIconColor(int color) {
+            paint.setColor(color);
+            invalidate();
+        }
+
+        @Override protected void onDraw(Canvas canvas) {
+            float w = getWidth();
+            float h = getHeight();
+            float size = Math.min(w, h);
+            if (size <= 0f) return;
+            float stroke = Math.max(1.5f, size * 0.11f);
+            paint.setStrokeWidth(stroke);
+            float cx = w * 0.44f;
+            float cy = h * 0.44f;
+            float radius = size * 0.27f;
+            canvas.drawCircle(cx, cy, radius, paint);
+            float offset = radius * 0.72f;
+            float handleEnd = size * 0.28f;
+            canvas.drawLine(cx + offset, cy + offset,
+                    cx + offset + handleEnd, cy + offset + handleEnd, paint);
         }
     }
 
@@ -333,6 +402,7 @@ public final class FloatingWindowPicker {
 
         private final LinearLayout sheetPanel;
         private final AssistantPanelBlur sheetBlur;
+        private final View dragHandle;
         private final TextView sheetTitle;
         private final TextView resetButton;
         private final TextView editButton;
@@ -343,6 +413,7 @@ public final class FloatingWindowPicker {
         private final ImageView[] pinnedSlotIcons = new ImageView[ARC_APP_COUNT];
         private final TextView[] pinnedSlotNumbers = new TextView[ARC_APP_COUNT];
         private final TextView[] pinnedSlotRemove = new TextView[ARC_APP_COUNT];
+        private final SearchIconView searchIcon;
         private final EditText searchInput;
         private final TextView clearSearch;
         private final TextView emptyMessage;
@@ -420,9 +491,10 @@ public final class FloatingWindowPicker {
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
             int arcBtnSize = dp(44);
-            ViewOutlineProvider circleOutline = new ViewOutlineProvider() {
+            ViewOutlineProvider squircleOutline = new ViewOutlineProvider() {
                 @Override public void getOutline(View view, Outline outline) {
-                    outline.setOval(0, 0, view.getWidth(), view.getHeight());
+                    float corner = Math.min(view.getWidth(), view.getHeight()) * 0.28f;
+                    outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), corner);
                     outline.setAlpha(1f);
                 }
             };
@@ -430,12 +502,9 @@ public final class FloatingWindowPicker {
             for (int i = 0; i < ARC_APP_COUNT; i++) {
                 final int slot = i;
                 FrameLayout holder = new FrameLayout(context);
-                holder.setElevation(dp(6));
-                holder.setOutlineProvider(circleOutline);
-                holder.setClipToOutline(true);
 
                 ImageView icon = new ImageView(context);
-                icon.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                icon.setScaleType(ImageView.ScaleType.FIT_CENTER);
                 holder.addView(icon, new FrameLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
@@ -449,10 +518,10 @@ public final class FloatingWindowPicker {
                 arcLayer.addView(holder, new FrameLayout.LayoutParams(arcBtnSize, arcBtnSize));
             }
 
-            // 6th item: Flyme blue circle with three white dots
+            // 6th item: ColorOS rounded-square blue tile with three white dots
             FrameLayout moreHolder = new FrameLayout(context);
-            moreHolder.setElevation(dp(7));
-            moreHolder.setOutlineProvider(circleOutline);
+            moreHolder.setElevation(dp(6));
+            moreHolder.setOutlineProvider(squircleOutline);
             moreHolder.setClipToOutline(true);
             MoreDotsView dotsView = new MoreDotsView(context);
             moreHolder.addView(dotsView, new FrameLayout.LayoutParams(
@@ -462,14 +531,24 @@ public final class FloatingWindowPicker {
             arcButtons[ARC_APP_COUNT] = moreHolder;
             arcLayer.addView(moreHolder, new FrameLayout.LayoutParams(arcBtnSize, arcBtnSize));
 
-            // Expandable All-Apps + Favorites Editor Sheet
+            // Expandable All-Apps + Favorites Editor Sheet (ColorOS frosted glass card)
             sheetPanel = new LinearLayout(context);
             sheetPanel.setOrientation(LinearLayout.VERTICAL);
-            sheetPanel.setPadding(dp(16), dp(14), dp(16), dp(14));
+            sheetPanel.setPadding(dp(18), dp(10), dp(18), dp(16));
             sheetPanel.setBackground(sheetBackground());
             sheetPanel.setElevation(0f);
             sheetPanel.setVisibility(View.GONE);
             sheetPanel.setOnClickListener(v -> { });
+
+            // Top drag handle pill (ColorOS bottom sheet indicator)
+            dragHandle = new View(context);
+            dragHandle.setBackground(roundedRect(paletteColor(0x26000000, 0x33FFFFFF), dp(2)));
+            LinearLayout.LayoutParams handleParams = new LinearLayout.LayoutParams(dp(36), dp(4));
+            handleParams.gravity = Gravity.CENTER_HORIZONTAL;
+            handleParams.bottomMargin = dp(10);
+            sheetPanel.addView(dragHandle, handleParams);
+
+            Typeface mediumTypeface = Typeface.create("sans-serif-medium", Typeface.NORMAL);
 
             // Header Row
             LinearLayout header = new LinearLayout(context);
@@ -477,18 +556,20 @@ public final class FloatingWindowPicker {
             header.setGravity(Gravity.CENTER_VERTICAL);
 
             sheetTitle = new TextView(context);
-            sheetTitle.setTextSize(16);
-            sheetTitle.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+            sheetTitle.setTextSize(17);
+            sheetTitle.setTypeface(mediumTypeface);
             sheetTitle.setTextColor(textPrimary());
             sheetTitle.setText(moduleContext.getString(R.string.hk_fp_title));
             header.addView(sheetTitle, new LinearLayout.LayoutParams(
                     0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
             resetButton = new TextView(context);
-            resetButton.setTextSize(13);
+            resetButton.setTextSize(12.5f);
+            resetButton.setTypeface(mediumTypeface);
             resetButton.setTextColor(textSecondary());
+            resetButton.setBackground(pillRipple(paletteColor(0x0E000000, 0x18FFFFFF)));
             resetButton.setText(moduleContext.getString(R.string.hk_fp_reset));
-            resetButton.setPadding(dp(10), dp(6), dp(10), dp(6));
+            resetButton.setPadding(dp(12), dp(5), dp(12), dp(5));
             resetButton.setVisibility(View.GONE);
             resetButton.setOnClickListener(v -> {
                 HapticFeedbackUtils.perform(context, v, HapticFeedbackConstants.CONTEXT_CLICK);
@@ -499,15 +580,18 @@ public final class FloatingWindowPicker {
                 gridAdapter.notifyDataSetChanged();
                 refreshArcItems();
             });
-            header.addView(resetButton, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            LinearLayout.LayoutParams resetParams = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            resetParams.rightMargin = dp(8);
+            header.addView(resetButton, resetParams);
 
             editButton = new TextView(context);
-            editButton.setTextSize(13);
-            editButton.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
-            editButton.setTextColor(FLYME_BLUE);
+            editButton.setTextSize(12.5f);
+            editButton.setTypeface(mediumTypeface);
+            editButton.setTextColor(accentBlue());
+            editButton.setBackground(pillRipple(accentTint()));
             editButton.setText(moduleContext.getString(R.string.hk_fp_edit));
-            editButton.setPadding(dp(10), dp(6), dp(6), dp(6));
+            editButton.setPadding(dp(13), dp(5), dp(13), dp(5));
             editButton.setOnClickListener(v -> {
                 HapticFeedbackUtils.perform(context, v, HapticFeedbackConstants.CONTEXT_CLICK);
                 setEditMode(!editMode);
@@ -522,11 +606,11 @@ public final class FloatingWindowPicker {
             pinnedStripContainer = new LinearLayout(context);
             pinnedStripContainer.setOrientation(LinearLayout.VERTICAL);
             pinnedStripContainer.setVisibility(View.GONE);
-            pinnedStripContainer.setPadding(dp(8), dp(8), dp(8), dp(8));
-            pinnedStripContainer.setBackground(roundedRect(paletteColor(0x0D000000, 0x16FFFFFF), dp(14)));
+            pinnedStripContainer.setPadding(dp(12), dp(10), dp(12), dp(10));
+            pinnedStripContainer.setBackground(roundedRect(paletteColor(0x0A000000, 0x12FFFFFF), dp(18)));
 
             pinnedHint = new TextView(context);
-            pinnedHint.setTextSize(11);
+            pinnedHint.setTextSize(11.5f);
             pinnedHint.setTextColor(textSecondary());
             pinnedHint.setText(moduleContext.getString(R.string.hk_fp_edit_hint));
             pinnedStripContainer.addView(pinnedHint, new LinearLayout.LayoutParams(
@@ -545,41 +629,40 @@ public final class FloatingWindowPicker {
                 final int index = i;
                 FrameLayout slotBox = new FrameLayout(context);
                 slotBox.setClipChildren(false);
-                LinearLayout.LayoutParams boxParams = new LinearLayout.LayoutParams(0, dp(48), 1f);
+                LinearLayout.LayoutParams boxParams = new LinearLayout.LayoutParams(0, dp(50), 1f);
                 pinnedSlotsRow.addView(slotBox, boxParams);
 
-                FrameLayout circle = new FrameLayout(context);
-                circle.setBackground(circleDrawable(paletteColor(0x16000000, 0x22FFFFFF)));
-                circle.setOutlineProvider(circleOutline);
-                circle.setClipToOutline(true);
+                FrameLayout slotHolder = new FrameLayout(context);
+                slotHolder.setBackground(emptySlotDrawable());
 
                 TextView num = new TextView(context);
                 num.setText(String.valueOf(i + 1));
                 num.setTextSize(13);
+                num.setTypeface(mediumTypeface);
                 num.setGravity(Gravity.CENTER);
                 num.setTextColor(textSecondary());
-                circle.addView(num, new FrameLayout.LayoutParams(
+                slotHolder.addView(num, new FrameLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
                 ImageView icon = new ImageView(context);
-                icon.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                icon.setScaleType(ImageView.ScaleType.FIT_CENTER);
                 icon.setVisibility(View.GONE);
-                circle.addView(icon, new FrameLayout.LayoutParams(
+                slotHolder.addView(icon, new FrameLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
                 FrameLayout.LayoutParams circleParams = new FrameLayout.LayoutParams(slotSize, slotSize, Gravity.CENTER);
-                slotBox.addView(circle, circleParams);
+                slotBox.addView(slotHolder, circleParams);
 
                 TextView removeBadge = new TextView(context);
                 removeBadge.setText("×");
                 removeBadge.setTextSize(11);
                 removeBadge.setTextColor(Color.WHITE);
                 removeBadge.setGravity(Gravity.CENTER);
-                removeBadge.setBackground(circleDrawable(0xFFE53935));
+                removeBadge.setBackground(badgeDrawable(0xFFE5484D));
                 removeBadge.setVisibility(View.GONE);
-                FrameLayout.LayoutParams removeParams = new FrameLayout.LayoutParams(dp(16), dp(16),
+                FrameLayout.LayoutParams removeParams = new FrameLayout.LayoutParams(dp(17), dp(17),
                         Gravity.TOP | Gravity.END);
-                removeParams.rightMargin = dp(4);
+                removeParams.rightMargin = dp(3);
                 slotBox.addView(removeBadge, removeParams);
 
                 slotBox.setOnClickListener(v -> {
@@ -594,7 +677,7 @@ public final class FloatingWindowPicker {
                     }
                 });
 
-                pinnedSlotHolders[i] = circle;
+                pinnedSlotHolders[i] = slotHolder;
                 pinnedSlotIcons[i] = icon;
                 pinnedSlotNumbers[i] = num;
                 pinnedSlotRemove[i] = removeBadge;
@@ -602,23 +685,23 @@ public final class FloatingWindowPicker {
 
             LinearLayout.LayoutParams stripParams = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            stripParams.topMargin = dp(10);
+            stripParams.topMargin = dp(12);
             sheetPanel.addView(pinnedStripContainer, stripParams);
 
-            // Search Bar (tap clears input, uses built-in letter keyboard)
+            // Search Bar (ColorOS full pill style; tap clears input, uses built-in letter keyboard)
             FrameLayout searchContainer = new FrameLayout(context);
             searchInput = new EditText(context);
             searchInput.setSingleLine(true);
-            searchInput.setTextSize(13);
+            searchInput.setTextSize(13.5f);
             searchInput.setHint(moduleContext.getString(R.string.hk_fp_search_hint));
             searchInput.setTextColor(textPrimary());
             searchInput.setHintTextColor(textSecondary());
-            searchInput.setPadding(dp(12), 0, dp(34), 0);
+            searchInput.setPadding(dp(38), 0, dp(36), 0);
             searchInput.setCursorVisible(false);
             searchInput.setFocusable(false);
             searchInput.setClickable(true);
             searchInput.setShowSoftInputOnFocus(false);
-            searchInput.setBackground(roundedRect(paletteColor(0x12000000, 0x1EFFFFFF), dp(12)));
+            searchInput.setBackground(roundedRect(paletteColor(0x0D000000, 0x16FFFFFF), dp(19)));
             searchInput.setOnClickListener(v -> {
                 if (!queryKeys.isEmpty()) {
                     HapticFeedbackUtils.perform(context, v, HapticFeedbackConstants.CONTEXT_CLICK);
@@ -630,19 +713,25 @@ public final class FloatingWindowPicker {
             searchContainer.addView(searchInput, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
+            searchIcon = new SearchIconView(context, textSecondary());
+            FrameLayout.LayoutParams searchIconParams = new FrameLayout.LayoutParams(
+                    dp(16), dp(16), Gravity.START | Gravity.CENTER_VERTICAL);
+            searchIconParams.leftMargin = dp(14);
+            searchContainer.addView(searchIcon, searchIconParams);
+
             clearSearch = new TextView(context);
             clearSearch.setText("×");
-            clearSearch.setTextSize(18);
+            clearSearch.setTextSize(17);
             clearSearch.setGravity(Gravity.CENTER);
             clearSearch.setTextColor(textSecondary());
             clearSearch.setVisibility(View.GONE);
             clearSearch.setOnClickListener(v -> searchInput.performClick());
-            searchContainer.addView(clearSearch, new FrameLayout.LayoutParams(dp(34),
+            searchContainer.addView(clearSearch, new FrameLayout.LayoutParams(dp(36),
                     ViewGroup.LayoutParams.MATCH_PARENT, Gravity.END));
 
             LinearLayout.LayoutParams searchParams = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, dp(38));
-            searchParams.topMargin = dp(10);
+            searchParams.topMargin = dp(12);
             sheetPanel.addView(searchContainer, searchParams);
 
             // Grid Area
@@ -659,7 +748,8 @@ public final class FloatingWindowPicker {
             appGrid.setLayoutManager(new GridLayoutManager(context, 4));
             appGrid.setItemAnimator(null);
             appGrid.setClipToPadding(false);
-            appGrid.setPadding(0, dp(6), 0, dp(4));
+            appGrid.setVerticalScrollBarEnabled(false);
+            appGrid.setPadding(0, dp(8), 0, dp(6));
             appGrid.setAdapter(gridAdapter);
             gridArea.addView(appGrid, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -687,16 +777,16 @@ public final class FloatingWindowPicker {
             addKeyboardRow(keyboardPanel, new String[]{"AS", "DF", "GH", "JK", "L"});
             addKeyboardRow(keyboardPanel, new String[]{"ZX", "CV", "BN", "M"});
             keyboardContainer.addView(keyboardPanel, new FrameLayout.LayoutParams(
-                    dp(224), ViewGroup.LayoutParams.WRAP_CONTENT, keyboardGravity));
+                    dp(232), ViewGroup.LayoutParams.WRAP_CONTENT, keyboardGravity));
 
             LinearLayout.LayoutParams kbParams = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            kbParams.topMargin = dp(6);
+            kbParams.topMargin = dp(8);
             sheetPanel.addView(keyboardContainer, kbParams);
 
             root.addView(sheetPanel, buildSheetLayoutParams());
             sheetBlur = new AssistantPanelBlur(sheetPanel,
-                    context.getResources().getDisplayMetrics().density, 24f);
+                    context.getResources().getDisplayMetrics().density, SHEET_CORNER_DP);
         }
 
         void prepare() {
@@ -772,13 +862,15 @@ public final class FloatingWindowPicker {
             LinearLayout row = new LinearLayout(context);
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(Gravity.CENTER_VERTICAL);
+            Typeface medium = Typeface.create("sans-serif-medium", Typeface.NORMAL);
             for (String key : keys) {
                 TextView button = new TextView(context);
                 button.setText(key);
                 button.setTextSize(12);
+                button.setTypeface(medium);
                 button.setGravity(Gravity.CENTER);
-                button.setTextColor(paletteColor(0xFF273134, 0xFFE4E9EA));
-                button.setBackground(roundedRect(paletteColor(0x16000000, 0x22FFFFFF), dp(7)));
+                button.setTextColor(paletteColor(0xFF1D2229, 0xFFE8ECF2));
+                button.setBackground(keycapBackground());
                 keyboardKeys.add(button);
                 button.setOnClickListener(view -> {
                     view.animate().cancel();
@@ -790,12 +882,12 @@ public final class FloatingWindowPicker {
                     updateSearchDisplay();
                     applyFilter();
                 });
-                LinearLayout.LayoutParams buttonParams = new LinearLayout.LayoutParams(0, dp(32), 1f);
-                buttonParams.setMargins(dp(2), dp(2), dp(2), dp(2));
+                LinearLayout.LayoutParams buttonParams = new LinearLayout.LayoutParams(0, dp(34), 1f);
+                buttonParams.setMargins(dp(2.5f), dp(2.5f), dp(2.5f), dp(2.5f));
                 row.addView(button, buttonParams);
             }
             keyboard.addView(row, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, dp(36)));
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(39)));
         }
 
         private void updateSearchDisplay() {
@@ -855,18 +947,13 @@ public final class FloatingWindowPicker {
             sheetPanel.setScaleX(1f);
             sheetPanel.setScaleY(1f);
             sheetPanel.setAlpha(0f);
-            sheetPanel.setTranslationY(dp(28));
+            sheetPanel.setTranslationY(dp(24));
+            sheetBlur.start();
             sheetPanel.animate()
                     .alpha(1f)
                     .translationY(0f)
                     .setDuration(220L)
-                    .setInterpolator(new PathInterpolator(0.2f, 0.9f, 0.25f, 1f))
-                    .withEndAction(() -> {
-                        if (isCurrent() && sheetOpen) {
-                            sheetBlur.start();
-                            sheetPanel.invalidate();
-                        }
-                    })
+                    .setInterpolator(new PathInterpolator(0.2f, 0.9f, 0.2f, 1f))
                     .start();
         }
 
@@ -874,14 +961,17 @@ public final class FloatingWindowPicker {
             if (!isCurrent() || !sheetOpen) return;
             sheetOpen = false;
             editMode = false;
-            sheetBlur.stop();
             sheetPanel.animate().cancel();
             sheetPanel.animate()
                     .alpha(0f)
-                    .translationY(dp(28))
+                    .translationY(dp(24))
                     .setDuration(160L)
+                    .setInterpolator(new PathInterpolator(0.4f, 0f, 1f, 1f))
                     .withEndAction(() -> {
-                        if (!sheetOpen) sheetPanel.setVisibility(View.GONE);
+                        if (!sheetOpen) {
+                            sheetBlur.stop();
+                            sheetPanel.setVisibility(View.GONE);
+                        }
                     })
                     .start();
 
@@ -919,6 +1009,7 @@ public final class FloatingWindowPicker {
                 if (i < pinnedKeys.size()) {
                     AppItem item = byKey.get(pinnedKeys.get(i));
                     if (item != null) {
+                        pinnedSlotHolders[i].setBackground(null);
                         pinnedSlotNumbers[i].setVisibility(View.GONE);
                         pinnedSlotIcons[i].setVisibility(View.VISIBLE);
                         pinnedSlotRemove[i].setVisibility(View.VISIBLE);
@@ -926,8 +1017,10 @@ public final class FloatingWindowPicker {
                         continue;
                     }
                 }
+                pinnedSlotHolders[i].setBackground(emptySlotDrawable());
                 pinnedSlotNumbers[i].setVisibility(View.VISIBLE);
                 pinnedSlotIcons[i].setVisibility(View.GONE);
+                pinnedSlotIcons[i].setTag(null);
                 pinnedSlotIcons[i].setImageDrawable(null);
                 pinnedSlotRemove[i].setVisibility(View.GONE);
             }
@@ -1018,7 +1111,6 @@ public final class FloatingWindowPicker {
         private void close() {
             if (!visible || closing) return;
             closing = true;
-            sheetBlur.stop();
 
             scrim.animate().cancel();
             scrim.animate().alpha(0f).setDuration(170L).start();
@@ -1027,11 +1119,13 @@ public final class FloatingWindowPicker {
                 sheetPanel.animate().cancel();
                 sheetPanel.animate()
                         .alpha(0f)
-                        .translationY(dp(28))
+                        .translationY(dp(24))
                         .setDuration(170L)
+                        .setInterpolator(new PathInterpolator(0.4f, 0f, 1f, 1f))
                         .withEndAction(this::finishClose)
                         .start();
             } else {
+                sheetBlur.stop();
                 int btnSize = dp(44);
                 float endX = arcOriginX - btnSize / 2f;
                 float endY = arcOriginY - btnSize / 2f;
@@ -1425,8 +1519,10 @@ public final class FloatingWindowPicker {
             ICON_WORKER.execute(() -> {
                 Bitmap bitmap = null;
                 try {
-                    bitmap = item.renderCircularIcon(context, moduleContext, sizePx);
-                } catch (Throwable ignored) { }
+                    bitmap = item.renderIcon(context, moduleContext, sizePx);
+                } catch (Throwable error) {
+                    Log.w(TAG, "renderIcon failed for " + item.key, error);
+                }
                 Bitmap finalBitmap = bitmap;
                 MAIN.post(() -> {
                     iconsLoading.remove(item.key);
@@ -1443,9 +1539,8 @@ public final class FloatingWindowPicker {
                             pinnedSlotIcons[i].setImageBitmap(finalBitmap);
                         }
                     }
-                    int pos = gridAdapter.indexOf(item.key);
-                    if (pos >= 0) {
-                        RecyclerView.ViewHolder vh = appGrid.findViewHolderForAdapterPosition(pos);
+                    for (int i = 0, count = appGrid.getChildCount(); i < count; i++) {
+                        RecyclerView.ViewHolder vh = appGrid.getChildViewHolder(appGrid.getChildAt(i));
                         if (vh instanceof GridHolder gh && item.key.equals(gh.icon.getTag())) {
                             gh.icon.setImageBitmap(finalBitmap);
                         }
@@ -1456,50 +1551,44 @@ public final class FloatingWindowPicker {
 
         private final class GridAdapter extends RecyclerView.Adapter<GridHolder> {
             private final List<AppItem> items = new ArrayList<>();
-            private final ViewOutlineProvider circleClip = new ViewOutlineProvider() {
-                @Override public void getOutline(View view, Outline outline) {
-                    outline.setOval(0, 0, view.getWidth(), view.getHeight());
-                }
-            };
 
             @Override public GridHolder onCreateViewHolder(ViewGroup parent, int viewType) {
                 LinearLayout cell = new LinearLayout(context);
                 cell.setOrientation(LinearLayout.VERTICAL);
                 cell.setGravity(Gravity.CENTER_HORIZONTAL);
                 cell.setPadding(dp(4), dp(8), dp(4), dp(8));
+                cell.setBackground(cellRipple());
 
                 FrameLayout iconWrap = new FrameLayout(context);
                 iconWrap.setClipChildren(false);
-                int iconSize = dp(44);
+                int iconSize = dp(48);
 
                 ImageView icon = new ImageView(context);
-                icon.setScaleType(ImageView.ScaleType.CENTER_CROP);
-                icon.setOutlineProvider(circleClip);
-                icon.setClipToOutline(true);
+                icon.setScaleType(ImageView.ScaleType.FIT_CENTER);
                 iconWrap.addView(icon, new FrameLayout.LayoutParams(iconSize, iconSize, Gravity.CENTER));
 
                 TextView badge = new TextView(context);
                 badge.setTextSize(10);
-                badge.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+                badge.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
                 badge.setTextColor(Color.WHITE);
                 badge.setGravity(Gravity.CENTER);
-                badge.setBackground(circleDrawable(FLYME_BLUE));
+                badge.setBackground(badgeDrawable(accentBlue()));
                 badge.setVisibility(View.GONE);
                 FrameLayout.LayoutParams badgeParams = new FrameLayout.LayoutParams(
-                        dp(18), dp(18), Gravity.TOP | Gravity.END);
+                        dp(19), dp(19), Gravity.TOP | Gravity.END);
                 iconWrap.addView(badge, badgeParams);
 
-                cell.addView(iconWrap, new LinearLayout.LayoutParams(dp(54), dp(52)));
+                cell.addView(iconWrap, new LinearLayout.LayoutParams(dp(58), dp(54)));
 
                 TextView label = new TextView(context);
-                label.setTextSize(11);
+                label.setTextSize(11.5f);
                 label.setSingleLine(true);
                 label.setEllipsize(TextUtils.TruncateAt.END);
                 label.setGravity(Gravity.CENTER);
-                label.setTextColor(textPrimary());
+                label.setTextColor(labelTextColor());
                 LinearLayout.LayoutParams labelParams = new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                labelParams.topMargin = dp(4);
+                labelParams.topMargin = dp(5);
                 cell.addView(label, labelParams);
 
                 cell.setLayoutParams(new RecyclerView.LayoutParams(
@@ -1509,16 +1598,19 @@ public final class FloatingWindowPicker {
 
             @Override public void onBindViewHolder(GridHolder holder, int position) {
                 AppItem item = items.get(position);
+                holder.item = item;
                 holder.label.setText(item.label);
-                holder.label.setTextColor(textPrimary());
+                holder.label.setTextColor(labelTextColor());
+                holder.itemView.setBackground(cellRipple());
                 int pinnedIdx = pinnedKeys.indexOf(item.key);
                 if (editMode && pinnedIdx >= 0) {
                     holder.badge.setText(String.valueOf(pinnedIdx + 1));
+                    holder.badge.setBackground(badgeDrawable(accentBlue()));
                     holder.badge.setVisibility(View.VISIBLE);
                 } else {
                     holder.badge.setVisibility(View.GONE);
                 }
-                bindIcon(holder.icon, item, dp(44));
+                bindIcon(holder.icon, item, dp(48));
                 holder.itemView.setOnClickListener(v -> {
                     if (editMode) {
                         togglePinned(item, v);
@@ -1526,6 +1618,20 @@ public final class FloatingWindowPicker {
                         launchFloating(item, v);
                     }
                 });
+            }
+
+            @Override public void onViewAttachedToWindow(GridHolder holder) {
+                super.onViewAttachedToWindow(holder);
+                if (holder.item != null && holder.icon.getDrawable() == null) {
+                    bindIcon(holder.icon, holder.item, dp(48));
+                }
+            }
+
+            @Override public void onViewRecycled(GridHolder holder) {
+                super.onViewRecycled(holder);
+                holder.item = null;
+                holder.icon.setTag(null);
+                holder.icon.setImageDrawable(null);
             }
 
             @Override public int getItemCount() {
@@ -1537,19 +1643,13 @@ public final class FloatingWindowPicker {
                 items.addAll(next);
                 notifyDataSetChanged();
             }
-
-            int indexOf(String key) {
-                for (int i = 0; i < items.size(); i++) {
-                    if (items.get(i).key.equals(key)) return i;
-                }
-                return -1;
-            }
         }
 
         private static final class GridHolder extends RecyclerView.ViewHolder {
             final ImageView icon;
             final TextView badge;
             final TextView label;
+            AppItem item;
 
             GridHolder(View itemView, ImageView icon, TextView badge, TextView label) {
                 super(itemView);
@@ -1575,21 +1675,29 @@ public final class FloatingWindowPicker {
             darkMode = next;
             scrim.setBackgroundColor(scrimColor());
             sheetPanel.setBackground(sheetBackground());
+            dragHandle.setBackground(roundedRect(paletteColor(0x26000000, 0x33FFFFFF), dp(2)));
             sheetTitle.setTextColor(textPrimary());
             resetButton.setTextColor(textSecondary());
+            resetButton.setBackground(pillRipple(paletteColor(0x0E000000, 0x18FFFFFF)));
+            editButton.setTextColor(accentBlue());
+            editButton.setBackground(pillRipple(accentTint()));
             pinnedHint.setTextColor(textSecondary());
-            pinnedStripContainer.setBackground(roundedRect(paletteColor(0x0D000000, 0x16FFFFFF), dp(14)));
+            pinnedStripContainer.setBackground(roundedRect(paletteColor(0x0A000000, 0x12FFFFFF), dp(18)));
             for (int i = 0; i < ARC_APP_COUNT; i++) {
-                pinnedSlotHolders[i].setBackground(circleDrawable(paletteColor(0x16000000, 0x22FFFFFF)));
+                if (pinnedSlotIcons[i].getVisibility() != View.VISIBLE) {
+                    pinnedSlotHolders[i].setBackground(emptySlotDrawable());
+                }
                 pinnedSlotNumbers[i].setTextColor(textSecondary());
+                pinnedSlotRemove[i].setBackground(badgeDrawable(0xFFE5484D));
             }
+            searchIcon.setIconColor(textSecondary());
             searchInput.setTextColor(textPrimary());
             searchInput.setHintTextColor(textSecondary());
-            searchInput.setBackground(roundedRect(paletteColor(0x12000000, 0x1EFFFFFF), dp(12)));
+            searchInput.setBackground(roundedRect(paletteColor(0x0D000000, 0x16FFFFFF), dp(19)));
             clearSearch.setTextColor(textSecondary());
             for (TextView key : keyboardKeys) {
-                key.setTextColor(paletteColor(0xFF273134, 0xFFE4E9EA));
-                key.setBackground(roundedRect(paletteColor(0x16000000, 0x22FFFFFF), dp(7)));
+                key.setTextColor(paletteColor(0xFF1D2229, 0xFFE8ECF2));
+                key.setBackground(keycapBackground());
             }
             emptyMessage.setTextColor(textSecondary());
             gridAdapter.notifyDataSetChanged();
@@ -1600,11 +1708,23 @@ public final class FloatingWindowPicker {
         }
 
         private int textPrimary() {
-            return paletteColor(0xFF1D2126, 0xFFF2F4F7);
+            return paletteColor(0xFF1A1D24, 0xFFF2F4F8);
+        }
+
+        private int labelTextColor() {
+            return paletteColor(0xE61A1D24, 0xE6F2F4F8);
         }
 
         private int textSecondary() {
-            return paletteColor(0xFF7B838C, 0xFFA4ACB5);
+            return paletteColor(0xFF7A828E, 0xFF9EA6B2);
+        }
+
+        private int accentBlue() {
+            return paletteColor(ACCENT_BLUE_LIGHT, ACCENT_BLUE_DARK);
+        }
+
+        private int accentTint() {
+            return paletteColor(0x162374FF, 0x264C8FFF);
         }
 
         private int paletteColor(int light, int dark) {
@@ -1612,19 +1732,53 @@ public final class FloatingWindowPicker {
         }
 
         private Drawable sheetBackground() {
-            int alpha = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S ? 0xA8 : 0xF5;
+            int alpha = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S ? 0xC2 : 0xF5;
             GradientDrawable bg = new GradientDrawable();
-            bg.setColor(paletteColor(0xFFFFFF | (alpha << 24), 0x23262B | (alpha << 24)));
-            bg.setCornerRadius(dp(24));
-            bg.setStroke(dp(1), paletteColor(0x22000000, 0x33FFFFFF));
+            bg.setColor(paletteColor(0xF7F9FC | (alpha << 24), 0x1E2126 | (alpha << 24)));
+            bg.setCornerRadius(dp(SHEET_CORNER_DP));
+            bg.setStroke(dp(1), paletteColor(0x18000000, 0x24FFFFFF));
             return bg;
         }
 
-        private Drawable circleDrawable(int color) {
+        private Drawable emptySlotDrawable() {
+            GradientDrawable d = new GradientDrawable();
+            d.setColor(paletteColor(0x12000000, 0x1AFFFFFF));
+            d.setCornerRadius(dp(12));
+            return d;
+        }
+
+        private Drawable badgeDrawable(int fillColor) {
             GradientDrawable d = new GradientDrawable();
             d.setShape(GradientDrawable.OVAL);
-            d.setColor(color);
+            d.setColor(fillColor);
+            d.setStroke(dp(1.5f), paletteColor(0xFFF7F9FC, 0xFF1E2126));
             return d;
+        }
+
+        private Drawable keycapBackground() {
+            return roundedRipple(paletteColor(0x0F000000, 0x18FFFFFF), dp(10));
+        }
+
+        private Drawable pillRipple(int fillColor) {
+            return roundedRipple(fillColor, dp(16));
+        }
+
+        private Drawable cellRipple() {
+            GradientDrawable mask = new GradientDrawable();
+            mask.setColor(Color.WHITE);
+            mask.setCornerRadius(dp(16));
+            return new RippleDrawable(
+                    ColorStateList.valueOf(paletteColor(0x14000000, 0x1FFFFFFF)),
+                    null, mask);
+        }
+
+        private Drawable roundedRipple(int fillColor, float radius) {
+            GradientDrawable content = new GradientDrawable();
+            content.setColor(fillColor);
+            content.setCornerRadius(radius);
+            return new RippleDrawable(
+                    ColorStateList.valueOf(paletteColor(0x18000000, 0x24FFFFFF)),
+                    content, content);
         }
 
         private Drawable roundedRect(int color, float radius) {
