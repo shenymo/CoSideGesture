@@ -985,14 +985,14 @@ public final class AppLauncherPanel {
             closeImmediately();
             LAUNCH_WORKER.execute(() -> {
                 try {
-                    LauncherApps launcherApps = context.getSystemService(LauncherApps.class);
                     if (entry.isShortcut()) {
-                        launcherApps.startShortcut(entry.packageName, entry.shortcutId,
+                        context.getSystemService(LauncherApps.class).startShortcut(
+                                entry.packageName, entry.shortcutId,
                                 null, null, entry.user);
                     } else {
-                        launcherApps.startMainActivity(entry.component, entry.user, null, null);
+                        SystemActions.launchMainActivity(context, entry.component, entry.user);
                     }
-                } catch (RuntimeException error) {
+                } catch (ReflectiveOperationException | RuntimeException error) {
                     Log.w(TAG, "Cannot launch " + entry.packageName, error);
                     MAIN.post(() -> Toast.makeText(context, moduleContext.getString(
                             R.string.hk_ws_cannot_open_app), Toast.LENGTH_SHORT).show());

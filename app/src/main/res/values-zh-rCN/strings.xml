@@ -2,6 +2,10 @@
     <string name="module_description">ColorOS 侧边手势增强</string>
     <string name="coside_back">返回</string>
     <string name="coside_enable">启用侧边手势</string>
+    <string name="coside_home_gestures">桌面侧边手势</string>
+    <string name="coside_corner_region">边角屏蔽区域</string>
+    <string name="coside_corner_width">宽度</string>
+    <string name="coside_corner_height">高度</string>
     <string name="coside_haptics">触觉反馈</string>
     <string name="coside_connected">LSPosed 已连接</string>
     <string name="coside_connect">在 LSPosed 启用 CoSideGesture 并勾选系统界面，然后重启系统界面。</string>

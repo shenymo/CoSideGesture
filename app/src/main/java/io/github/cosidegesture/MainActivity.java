@@ -21,6 +21,7 @@ import android.widget.EditText;
 import android.widget.ImageButton;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -28,6 +29,8 @@ import androidx.appcompat.app.AppCompatActivity;
 import com.google.android.material.button.MaterialButton;
 import com.google.android.material.card.MaterialCardView;
 import com.google.android.material.materialswitch.MaterialSwitch;
+import com.google.android.material.slider.LabelFormatter;
+import com.google.android.material.slider.Slider;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -116,6 +119,7 @@ public final class MainActivity extends AppCompatActivity {
 
         LinearLayout gestures = column();
         addSwitch(gestures, R.string.coside_enable, Settings.ENABLED, false, null);
+        addSwitch(gestures, R.string.coside_home_gestures, Settings.HOME_GESTURES, false, null);
         boolean fan = prefs.getBoolean(Settings.FAN, false);
         addChoice(gestures, R.string.card_side_gesture_mode_title,
                 fan ? R.string.card_side_gesture_mode_fan : R.string.card_side_gesture_mode_direction,
@@ -176,6 +180,10 @@ public final class MainActivity extends AppCompatActivity {
         LinearLayout actions = column();
         addAction(actions, R.string.core_corner_actions_zones_title, R.string.core_action_edit,
                 () -> openEditor(true));
+        int width = prefs.getInt(Settings.CORNER_WIDTH, Settings.DEFAULT_CORNER_WIDTH);
+        int height = prefs.getInt(Settings.CORNER_HEIGHT, Settings.DEFAULT_CORNER_HEIGHT);
+        addAction(actions, R.string.coside_corner_region,
+                getString(R.string.coside_corner_dimensions, width, height), this::editCornerRegion);
         addSection(page, R.string.core_corner_gesture_section, actions);
         LinearLayout distances = column();
         addSwitch(distances, R.string.core_corner_split_distance_title, Settings.CORNER_SPLIT, false,
@@ -184,6 +192,60 @@ public final class MainActivity extends AppCompatActivity {
             addSwitch(distances, R.string.core_corner_far_action_title, Settings.CORNER_FAR, false, null);
         }
         addSection(page, R.string.core_corner_distance_section, distances);
+    }
+
+    private void editCornerRegion() {
+        LinearLayout editor = column();
+        editor.setPadding(dp(24), dp(8), dp(24), dp(8));
+        CornerRegionPreview preview = new CornerRegionPreview(this);
+        preview.setBackground(roundRect(surfaceStrongColor(), 18));
+        editor.addView(preview, new LinearLayout.LayoutParams(-1, dp(268)));
+
+        Slider width = addCornerSlider(editor, R.string.coside_corner_width,
+                prefs.getInt(Settings.CORNER_WIDTH, Settings.DEFAULT_CORNER_WIDTH), 8, 120);
+        Slider height = addCornerSlider(editor, R.string.coside_corner_height,
+                prefs.getInt(Settings.CORNER_HEIGHT, Settings.DEFAULT_CORNER_HEIGHT), 16, 240);
+        Runnable updatePreview = () -> preview.setRegion((int) width.getValue(), (int) height.getValue());
+        width.addOnChangeListener((slider, value, fromUser) -> updatePreview.run());
+        height.addOnChangeListener((slider, value, fromUser) -> updatePreview.run());
+        updatePreview.run();
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(editor);
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle(R.string.coside_corner_region)
+                .setView(scroll).setNegativeButton(R.string.core_action_cancel, null)
+                .setPositiveButton(R.string.core_action_save, (window, which) -> {
+                    int widthDp = (int) width.getValue();
+                    int heightDp = (int) height.getValue();
+                    prefs.edit().putInt(Settings.CORNER_WIDTH, widthDp)
+                            .putInt(Settings.CORNER_HEIGHT, heightDp).apply();
+                    render(true);
+                }).show();
+        styleDialog(dialog);
+        attachDialogButtonHaptics(dialog);
+    }
+
+    private Slider addCornerSlider(LinearLayout editor, int title, int value, int min, int max) {
+        Slider slider = new Slider(this);
+        slider.setId(View.generateViewId());
+        slider.setValueFrom(min);
+        slider.setValueTo(max);
+        slider.setStepSize(1);
+        slider.setValue(value);
+        slider.setLabelBehavior(LabelFormatter.LABEL_GONE);
+
+        LinearLayout header = row();
+        header.setPadding(0, dp(12), 0, 0);
+        TextView label = text(getString(title), 15, textColor());
+        label.setLabelFor(slider.getId());
+        header.addView(label, weighted());
+        TextView reading = text(getString(R.string.coside_corner_value, value), 14, subtextColor());
+        header.addView(reading);
+        slider.addOnChangeListener((view, next, fromUser) ->
+                reading.setText(getString(R.string.coside_corner_value, (int) next)));
+        editor.addView(header, matchWrap());
+        editor.addView(slider, matchWrap());
+        return slider;
     }
 
     private void openEditor(boolean corner) {
@@ -269,8 +331,12 @@ public final class MainActivity extends AppCompatActivity {
     }
 
     private MaterialButton addAction(LinearLayout group, int title, int label, Runnable action) {
+        return addAction(group, title, getString(label), action);
+    }
+
+    private MaterialButton addAction(LinearLayout group, int title, String label, Runnable action) {
         LinearLayout row = settingRow(group, title);
-        MaterialButton button = filledButton(getString(label), primaryColor(), getColor(R.color.flyme_on_primary));
+        MaterialButton button = filledButton(label, primaryColor(), getColor(R.color.flyme_on_primary));
         button.setOnClickListener(view -> {
             performTapHaptic(view);
             action.run();

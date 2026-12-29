@@ -25,10 +25,12 @@ final class Gesture {
     final long downTime;
     final int touchSlop;
     final boolean floatingArrow;
+    final boolean standalone;
     private final float startY;
     Selection preview;
     boolean consumed;
     boolean actionReady;
+    boolean pilfered;
 
     static final class Selection {
         private final Settings.Action action;
@@ -58,9 +60,11 @@ final class Gesture {
         }
     }
 
-    Gesture(Context context, SharedPreferences prefs, MotionEvent down, boolean left, boolean corner) {
+    Gesture(Context context, SharedPreferences prefs, MotionEvent down, boolean left, boolean corner,
+            boolean standalone) {
         this.left = left;
         this.corner = corner;
+        this.standalone = standalone;
         float density = context.getResources().getDisplayMetrics().density;
         touchSlop = ViewConfiguration.get(context).getScaledTouchSlop();
         floatingArrow = prefs.getInt(Settings.ANIMATION, Settings.FLOATING_ARROW) != Settings.RIBBON;
@@ -155,6 +159,11 @@ final class Gesture {
         return corner;
     }
 
+    boolean movedInCorner(float distance) {
+        return state.isTracking()
+                && (state.inwardDistance() >= distance || state.verticalDelta() <= -distance);
+    }
+
     boolean isLeft() {
         return left;
     }
@@ -170,9 +179,16 @@ final class Gesture {
     }
 
     private Selection select() {
-        if (corner && state.verticalDelta() >= 0f) return null;
-        if (!(fan || corner ? state.readyForFan(nearDistance) : state.ready())) return null;
-        float distance = state.travelDistance();
+        float distance;
+        if (corner) {
+            float upward = -state.verticalDelta();
+            if (!state.isTracking() || upward <= 0f) return null;
+            distance = (float) Math.hypot(Math.max(0f, state.inwardDistance()), upward);
+            if (distance < nearDistance) return null;
+        } else {
+            if (!(fan ? state.readyForFan(nearDistance) : state.ready())) return null;
+            distance = state.travelDistance();
+        }
         int tier = SettingsStore.sideGestureTier(distance, middleDistance, farDistance);
         int zone = corner ? 0 : fan ? fanZone(tier) : state.direction();
         return selections[tier][zone];

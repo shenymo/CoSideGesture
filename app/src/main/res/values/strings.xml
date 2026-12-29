@@ -3,6 +3,12 @@
     <string name="module_description">ColorOS side gestures</string>
     <string name="coside_back">Back</string>
     <string name="coside_enable">Enable side gestures</string>
+    <string name="coside_home_gestures">Side gestures on home screen</string>
+    <string name="coside_corner_region">Corner block area</string>
+    <string name="coside_corner_width">Width</string>
+    <string name="coside_corner_height">Height</string>
+    <string name="coside_corner_value">%1$d dp</string>
+    <string name="coside_corner_dimensions">%1$d × %2$d dp</string>
     <string name="coside_haptics">Haptic feedback</string>
     <string name="coside_connected">LSPosed connected</string>
     <string name="coside_connect">Enable CoSideGesture for System UI in LSPosed, then restart System UI.</string>

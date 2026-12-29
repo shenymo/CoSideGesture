@@ -43,14 +43,16 @@ final class SideSwipeFeedback {
         float vertical = gesture.verticalDelta();
         float angle = gesture.arrowAngle();
         int tier = selection == null ? -1 : selection.tier();
+        boolean moved = gesture.isCorner() ? gesture.movedInCorner(gesture.touchSlop)
+                : inward > gesture.touchSlop;
         main.post(() -> {
             if (current != gesture) return;
-            if (!ending && !attachAttempted && inward > gesture.touchSlop) {
+            if (haptic) HapticFeedbackUtils.perform(context, null, HapticFeedbackConstants.CONTEXT_CLICK);
+            if (!ending && !attachAttempted && moved) {
                 attachAttempted = true;
                 attach(context, gesture);
             }
             if (view != null) view.move(inward, vertical, angle, tier, label, eventTime, ending);
-            if (haptic) HapticFeedbackUtils.perform(context, view, HapticFeedbackConstants.CLOCK_TICK);
         });
     }
 

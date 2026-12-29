@@ -6,8 +6,13 @@ import java.util.Map;
 final class Settings {
     static final String PREFS = "cosidegesture";
     static final String ENABLED = "enabled";
+    static final String HOME_GESTURES = "home_gestures";
     static final String FAN = "fan";
     static final String CORNERS = "corners";
+    static final String CORNER_WIDTH = "corner_width_dp";
+    static final String CORNER_HEIGHT = "corner_height_dp";
+    static final int DEFAULT_CORNER_WIDTH = 32;
+    static final int DEFAULT_CORNER_HEIGHT = 144;
     static final String SPLIT = "split";
     static final String FAR = "far";
     static final String CORNER_SPLIT = "corner_split";

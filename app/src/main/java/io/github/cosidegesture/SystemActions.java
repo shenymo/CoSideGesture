@@ -14,7 +14,9 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
+import android.os.Process;
 import android.os.SystemClock;
+import android.os.UserHandle;
 import android.util.Log;
 import android.view.Gravity;
 import android.view.InputEvent;
@@ -132,10 +134,31 @@ final class SystemActions {
     }
 
     private ActivityManager.RunningTaskInfo currentTask(Context context) throws ReflectiveOperationException {
+        var task = foregroundTask(context);
+        return task != null && (int) Reflect.call(task, "getActivityType") == 1 && task.taskId >= 0
+                ? task : null;
+    }
+
+    static boolean isHomeForeground(Context context) throws ReflectiveOperationException {
+        var task = foregroundTask(context);
+        return task != null && (int) Reflect.call(task, "getActivityType") == 2;
+    }
+
+    private static ActivityManager.RunningTaskInfo foregroundTask(Context context) {
         var tasks = context.getSystemService(ActivityManager.class).getRunningTasks(1);
-        if (tasks.isEmpty()) return null;
-        var task = tasks.get(0);
-        return (int) Reflect.call(task, "getActivityType") == 1 && task.taskId >= 0 ? task : null;
+        return tasks.isEmpty() ? null : tasks.get(0);
+    }
+
+    static void launchMainActivity(Context context, ComponentName component, UserHandle user)
+            throws ReflectiveOperationException {
+        Intent intent = Intent.makeMainActivity(component)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
+        if (Process.myUserHandle().equals(user)) {
+            context.startActivity(intent);
+        } else {
+            Reflect.method(Context.class, "startActivityAsUser", Intent.class, UserHandle.class)
+                    .invoke(context, intent, user);
+        }
     }
 
     static Object activityTaskService() throws ReflectiveOperationException {

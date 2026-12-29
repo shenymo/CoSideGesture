@@ -44,13 +44,17 @@ public final class ColorOsModule extends XposedModule {
         private final Field side;
         private final Field allowed;
         private final Field displaySize;
+        private final Field statusBarHeight;
         private final Field configuration;
         private final Field monitorCompat;
         private final Field mainHandler;
         private final Field inputMonitor;
         private final Method bottomHeight;
+        private final Method leftWidth;
+        private final Method rightWidth;
         private final Method responds;
         private final Method pilfer;
+        private final Method setBatchingEnabled;
         private final Method resetInjection;
         private final Method eventDisplay;
         private final Field thresholdCrossed;
@@ -74,8 +78,11 @@ public final class ColorOsModule extends XposedModule {
             allowed = Reflect.field(detector, "mAllowGesture");
             thresholdCrossed = Reflect.field(detector, "mThresholdCrossed");
             displaySize = Reflect.field(detector, "mDisplaySize");
+            statusBarHeight = Reflect.field(detector, "mStatusBarHeight");
             configuration = Reflect.field(detector, "mSideGestureConfiguration");
             bottomHeight = Reflect.method(configuration.getType(), "getBottomGestureAreaHeight");
+            leftWidth = Reflect.method(configuration.getType(), "getSideGestureAreaWidthLeft");
+            rightWidth = Reflect.method(configuration.getType(), "getSideGestureAreaWidthRight");
             responds = Reflect.method(detector, "shouldRespondToGesture");
             resetInjection = Reflect.method(detector, "resetEventInterceptInjectState");
             lastAction = Reflect.field(detector, "mLastMotionEventAction");
@@ -87,6 +94,7 @@ public final class ColorOsModule extends XposedModule {
             monitorCompat = Reflect.field(displayHandler, "inputMonitorCompat");
             inputMonitor = Reflect.field(monitorCompat.getType(), "mInputMonitor");
             pilfer = Reflect.method(inputMonitor.getType(), "pilferPointers");
+            setBatchingEnabled = Reflect.method(displayHandler, "setBatchingEnabled", boolean.class);
             actions = new SystemActions(loader);
         }
 
@@ -119,29 +127,7 @@ public final class ColorOsModule extends XposedModule {
             }
             Context ui = (Context) context.get(detector);
             if (kind == MotionEvent.ACTION_DOWN) {
-                Gesture previous = gestures.remove(detector);
-                if (previous != null) feedback.finish(previous, false);
-                Object result = chain.proceed();
-                if (event.getActionMasked() == MotionEvent.ACTION_DOWN
-                        && event.getPointerCount() == 1
-                        && event.isFromSource(InputDevice.SOURCE_TOUCHSCREEN)
-                        && prefs.getBoolean(Settings.ENABLED, false)
-                        && accepts(detector)
-                        && !ui.getSystemService(KeyguardManager.class).isKeyguardLocked()) {
-                    float density = ui.getResources().getDisplayMetrics().density;
-                    int bottom = (int) bottomHeight.invoke(configuration.get(detector));
-                    int height = ((Point) displaySize.get(detector)).y;
-                    boolean corner = prefs.getBoolean(Settings.CORNERS, false)
-                            && event.getY() >= height - Math.max(bottom, 50 * density) - 96 * density;
-                    boolean left = side.getBoolean(detector);
-                    Gesture gesture = new Gesture(ui, prefs, event, left, corner);
-                    if (corner && !gesture.hasBindings()) {
-                        gesture = new Gesture(ui, prefs, event, left, false);
-                    }
-                    gestures.put(detector, gesture);
-                    feedback.begin(gesture);
-                }
-                return result;
+                return onDown(chain, detector, ui, event);
             }
 
             Gesture gesture = gestures.get(detector);
@@ -150,19 +136,26 @@ public final class ColorOsModule extends XposedModule {
             if (terminal) gestures.remove(detector);
             if (gesture.consumed) return null;
             if (kind == MotionEvent.ACTION_CANCEL || kind == MotionEvent.ACTION_POINTER_DOWN
-                    || !accepts(detector) || !prefs.getBoolean(Settings.ENABLED, false)) {
-                gestures.remove(detector);
+                    || !prefs.getBoolean(Settings.ENABLED, false)) {
                 feedback.finish(gesture, false);
+                if (gesture.standalone) {
+                    gesture.consumed = true;
+                    return null;
+                }
+                gestures.remove(detector);
                 return chain.proceed();
             }
-            if (kind != MotionEvent.ACTION_MOVE && kind != MotionEvent.ACTION_UP) return chain.proceed();
+            if (kind != MotionEvent.ACTION_MOVE && kind != MotionEvent.ACTION_UP) {
+                return gesture.standalone ? null : chain.proceed();
+            }
 
+            boolean nativeTracking = !gesture.standalone && accepts(detector);
             Gesture.Selection selection = gesture.update(event);
             boolean custom = selection != null && selection.action() != Settings.Action.SYSTEM
-                    && (selection.action() != Settings.Action.BACK || gesture.isCorner());
+                    && (selection.action() != Settings.Action.BACK || !nativeTracking);
             boolean changed = selection != gesture.preview;
             if (changed) {
-                gesture.actionReady = custom && actions.canRun(ui, selection);
+                gesture.actionReady = selection != null && actions.canRun(ui, selection);
                 gesture.preview = selection;
             }
             boolean canClaim = custom && gesture.actionReady;
@@ -170,27 +163,37 @@ public final class ColorOsModule extends XposedModule {
             String label = !terminal && hasAction && prefs.getBoolean(Settings.PREVIEW, true)
                     ? selection.label() : null;
             feedback.move(ui, gesture, selection, label,
-                    !terminal && hasAction && changed && prefs.getBoolean(Settings.HAPTIC, true),
+                    selection != null && changed && prefs.getBoolean(Settings.HAPTIC, true),
                     event.getEventTime(), terminal);
-            if (!canClaim || (!terminal && gesture.atReleaseOnly())) {
-                boolean nativeRelease = terminal && selection != null
+            boolean commit = canClaim && (terminal || !gesture.atReleaseOnly());
+            if (gesture.standalone) {
+                if (!terminal && !gesture.pilfered
+                        && (gesture.isCorner() ? gesture.movedInCorner(gesture.touchSlop / 2f) : canClaim)) {
+                    gesture.pilfered = pilfer(chain);
+                }
+                if (terminal || (commit && gesture.pilfered)) {
+                    boolean claimed = !gesture.isCorner() || gesture.pilfered;
+                    finish(ui, gesture, selection, claimed && commit && hasAction, event.getY());
+                }
+                return null;
+            }
+
+            if (!terminal && canClaim && (commit || !nativeTracking) && !gesture.pilfered) {
+                gesture.pilfered = pilfer(chain);
+            }
+            if (!commit || (!terminal && !gesture.pilfered)) {
+                boolean nativeRelease = terminal && nativeTracking && selection != null
                         && thresholdCrossed.getBoolean(detector);
                 Object result = chain.proceed();
-                if (terminal || !accepts(detector)) {
-                    gestures.remove(detector);
-                    feedback.finish(gesture, nativeRelease);
-                }
+                if (terminal) feedback.finish(gesture, nativeRelease);
                 return result;
             }
 
-            Map<?, ?> handlers = (Map<?, ?>) chain.getArg(1);
-            Object handler = handlers.get(0);
-            if (handler == null) {
-                if (terminal) feedback.finish(gesture, false);
-                return chain.proceed();
+            if (!allowed.getBoolean(detector)) {
+                finish(ui, gesture, selection, hasAction, event.getY());
+                return null;
             }
             try {
-                if (!terminal) pilfer.invoke(inputMonitor.get(monitorCompat.get(handler)));
                 resetInjection.invoke(detector);
                 misTouchUpEvent.setBoolean(detector, false);
             } catch (ReflectiveOperationException error) {
@@ -202,17 +205,95 @@ public final class ColorOsModule extends XposedModule {
             MotionEvent cancel = MotionEvent.obtain(event);
             try {
                 cancel.setAction(MotionEvent.ACTION_CANCEL);
-                chain.proceed(new Object[]{cancel, handlers});
+                chain.proceed(new Object[]{cancel, chain.getArg(1)});
             } finally {
-                feedback.finish(gesture, hasAction);
                 if (!nativeMain.post(cancel::recycle)) cancel.recycle();
             }
             lastAction.setInt(detector, MotionEvent.ACTION_UP);
-            gesture.consumed = true;
-            if (hasAction) {
-                actions.run(ui, selection, gesture.isLeft(), gesture.anchorY(event.getY()));
-            }
+            finish(ui, gesture, selection, hasAction, event.getY());
             return null;
+        }
+
+        private Object onDown(Chain chain, Object detector, Context ui, MotionEvent event)
+                throws Throwable {
+            Gesture previous = gestures.remove(detector);
+            if (previous != null) feedback.finish(previous, false);
+            if (event.getPointerCount() != 1 || !event.isFromSource(InputDevice.SOURCE_TOUCHSCREEN)
+                    || !prefs.getBoolean(Settings.ENABLED, false)) return chain.proceed();
+
+            Point size = (Point) displaySize.get(detector);
+            float x = event.getX();
+            float y = event.getY();
+            if (x < 0 || x >= size.x || y < 0 || y >= size.y) return chain.proceed();
+
+            Object config = configuration.get(detector);
+            boolean left = x <= (int) leftWidth.invoke(config);
+            boolean edge = left || x >= size.x - (int) rightWidth.invoke(config);
+            float density = ui.getResources().getDisplayMetrics().density;
+            boolean cornerLeft = x < size.x / 2f;
+            float cornerWidth = prefs.getInt(Settings.CORNER_WIDTH, Settings.DEFAULT_CORNER_WIDTH)
+                    * density;
+            float cornerHeight = prefs.getInt(Settings.CORNER_HEIGHT, Settings.DEFAULT_CORNER_HEIGHT)
+                    * density;
+            boolean corner = prefs.getBoolean(Settings.CORNERS, false)
+                    && y >= size.y - cornerHeight
+                    && (cornerLeft ? x : size.x - x) < cornerWidth;
+            if ((!edge && !corner)
+                    || ui.getSystemService(KeyguardManager.class).isKeyguardLocked()) {
+                return chain.proceed();
+            }
+            float bottomGestureTop = size.y - Math.max((int) bottomHeight.invoke(config), 50 * density);
+            Object handler = ((Map<?, ?>) chain.getArg(1)).get(0);
+            if (corner && handler != null) {
+                Gesture gesture = new Gesture(ui, prefs, event, cornerLeft, true, true);
+                if (gesture.hasBindings()) {
+                    setBatchingEnabled.invoke(handler, false);
+                    if (y >= bottomGestureTop) gesture.pilfered = pilfer(chain);
+                    begin(detector, gesture);
+                    return null;
+                }
+            }
+            if (!edge) return chain.proceed();
+            boolean home = SystemActions.isHomeForeground(ui);
+            if (home && !prefs.getBoolean(Settings.HOME_GESTURES, false)) return chain.proceed();
+            boolean homeEdge = home && y > statusBarHeight.getInt(detector)
+                    && y < bottomGestureTop && handler != null;
+            Object result = chain.proceed();
+            if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                if (accepts(detector)) {
+                    begin(detector, new Gesture(ui, prefs, event, side.getBoolean(detector), false, false));
+                } else if (homeEdge) {
+                    Gesture gesture = new Gesture(ui, prefs, event, left, false, true);
+                    if (gesture.hasBindings()) begin(detector, gesture);
+                }
+            }
+            return result;
+        }
+
+        private void begin(Object detector, Gesture gesture) {
+            gestures.put(detector, gesture);
+            feedback.begin(gesture);
+        }
+
+        private boolean pilfer(Chain chain) {
+            Object handler = ((Map<?, ?>) chain.getArg(1)).get(0);
+            if (handler == null) return false;
+            try {
+                pilfer.invoke(inputMonitor.get(monitorCompat.get(handler)));
+                return true;
+            } catch (ReflectiveOperationException error) {
+                log(Log.WARN, TAG, "Cannot claim side gesture", error);
+                return false;
+            }
+        }
+
+        private void finish(Context ui, Gesture gesture, Gesture.Selection selection, boolean hasAction,
+                float y) {
+            gesture.consumed = true;
+            feedback.finish(gesture, hasAction);
+            if (hasAction) {
+                actions.run(ui, selection, gesture.isLeft(), gesture.anchorY(y));
+            }
         }
 
         private boolean accepts(Object detector) throws ReflectiveOperationException {
