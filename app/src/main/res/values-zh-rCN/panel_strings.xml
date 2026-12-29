@@ -19,4 +19,13 @@
     <string name="hk_ts_open_floating_app">以小窗打开%1$s</string>
     <string name="hk_ts_unnamed_app">未命名应用</string>
     <string name="hk_ws_cannot_open_app">无法打开应用</string>
+    <string name="hk_fp_title">小窗应用</string>
+    <string name="hk_fp_edit">编辑</string>
+    <string name="hk_fp_done">完成</string>
+    <string name="hk_fp_reset">重置</string>
+    <string name="hk_fp_more_apps">更多应用</string>
+    <string name="hk_fp_edit_title">编辑常用小窗 (%1$d/%2$d)</string>
+    <string name="hk_fp_edit_hint">点击下方应用添加常用，点击上方图标移除；未填满的位置自动用最近应用补齐</string>
+    <string name="hk_fp_search_hint">搜首字母 · 点击此处清空</string>
+    <string name="hk_fp_max_pinned">最多可设置 %1$d 个常用小窗应用</string>
 </resources>

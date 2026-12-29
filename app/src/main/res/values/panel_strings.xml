@@ -19,4 +19,13 @@
     <string name="hk_ts_open_floating_app">Open %1$s in Floating Window</string>
     <string name="hk_ts_unnamed_app">Unnamed app</string>
     <string name="hk_ws_cannot_open_app">Unable to open app</string>
+    <string name="hk_fp_title">Floating Window Apps</string>
+    <string name="hk_fp_edit">Edit</string>
+    <string name="hk_fp_done">Done</string>
+    <string name="hk_fp_reset">Reset</string>
+    <string name="hk_fp_more_apps">More apps</string>
+    <string name="hk_fp_edit_title">Edit Favorites (%1$d/%2$d)</string>
+    <string name="hk_fp_edit_hint">Tap apps below to pin; tap icons above to remove. Empty slots auto-fill with recent apps.</string>
+    <string name="hk_fp_search_hint">Search initials · Tap here to clear</string>
+    <string name="hk_fp_max_pinned">Up to %1$d favorite apps can be pinned</string>
 </resources>

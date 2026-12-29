@@ -323,6 +323,7 @@ public final class RecentTaskSwitcher {
 
         void show(boolean fromLeft, float anchorY) {
             AppLauncherPanel.dismissActivePopup();
+            FloatingWindowPicker.dismissActivePopup();
             boolean sideChanged = this.fromLeft != fromLeft;
             this.fromLeft = fromLeft;
             this.anchorY = anchorY;

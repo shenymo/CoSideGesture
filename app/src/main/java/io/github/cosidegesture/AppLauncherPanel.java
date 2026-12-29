@@ -482,6 +482,7 @@ public final class AppLauncherPanel {
 
         void show(boolean fromLeft, float anchorY) {
             RecentTaskSwitcher.dismissActivePopup();
+            FloatingWindowPicker.dismissActivePopup();
             this.fromLeft = fromLeft;
             this.anchorY = anchorY;
             if (!attachWindow()) return;
@@ -1027,10 +1028,7 @@ public final class AppLauncherPanel {
                         launcherApps.startShortcut(entry.packageName, entry.shortcutId,
                                 null, SystemActions.floatOptions(), entry.user);
                     } else {
-                        Intent launch = Intent.makeMainActivity(entry.component)
-                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                        int user = (int) Reflect.call(entry.user, "getIdentifier");
-                        SystemActions.launchFloatingActivity(launch, user, entry.packageName);
+                        SystemActions.launchFloatingComponent(context, entry.component, entry.user);
                     }
                 } catch (Throwable error) {
                     MAIN.post(() -> Toast.makeText(context, moduleContext.getString(R.string.hk_cannot_open_floating_window), Toast.LENGTH_SHORT).show());

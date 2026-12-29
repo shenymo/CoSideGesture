@@ -23,9 +23,13 @@ public final class AssistantPanelBlur implements View.OnAttachStateChangeListene
     private boolean failed;
 
     public AssistantPanelBlur(View content, float density) {
+        this(content, density, 12f);
+    }
+
+    public AssistantPanelBlur(View content, float density, float cornerRadiusDp) {
         this.content = content;
         radius = Math.max(1, Math.round(32f * density));
-        cornerRadius = Math.max(1f, 12f * density);
+        cornerRadius = Math.max(1f, cornerRadiusDp * density);
     }
 
     public void start() {

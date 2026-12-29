@@ -38,6 +38,7 @@ final class SystemActions {
     private Context moduleContext;
     private RecentTaskSwitcher.Popup taskSwitcher;
     private AppLauncherPanel.Popup appLauncher;
+    private FloatingWindowPicker.Popup floatingPicker;
     private boolean torch;
 
     SystemActions(ClassLoader loader) {
@@ -83,7 +84,14 @@ final class SystemActions {
                         }
                         appLauncher.show(left, anchorY);
                     }
-                    case FLOAT_LAUNCHER -> selectFloatingApp(context, left);
+                    case FLOAT_LAUNCHER -> {
+                        preparePopupContext(context);
+                        if (floatingPicker == null) {
+                            floatingPicker = new FloatingWindowPicker.Popup(context, moduleContext);
+                            floatingPicker.prepare();
+                        }
+                        floatingPicker.show(left);
+                    }
                     case FLOAT_CURRENT -> {
                         var task = currentTask(context);
                         if (task != null) startTask(task.taskId, true);
@@ -112,8 +120,10 @@ final class SystemActions {
         Context resources = context.createPackageContext("io.github.cosidegesture", 0);
         if (taskSwitcher != null) taskSwitcher.release();
         if (appLauncher != null) appLauncher.release();
+        if (floatingPicker != null) floatingPicker.release();
         taskSwitcher = null;
         appLauncher = null;
+        floatingPicker = null;
         popupContext = context;
         moduleContext = resources;
     }
@@ -312,32 +322,55 @@ final class SystemActions {
         };
     }
 
-    private void selectFloatingApp(Context context, boolean left) {
-        var pm = context.getPackageManager();
-        Intent launcher = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
-        var choices = new ArrayList<>(pm.queryIntentActivities(launcher, 0));
-        choices.sort(new ResolveInfo.DisplayNameComparator(pm));
-        CharSequence[] labels = choices.stream().map(app -> app.loadLabel(pm)).toArray(CharSequence[]::new);
-        showPanel(context, "小窗选择", labels, left, index -> {
-            var app = choices.get(index).activityInfo;
-            Intent intent = new Intent(launcher).setClassName(app.packageName, app.name)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            launchFloatingActivity(intent, userId(), app.packageName);
-        });
+    static void launchFloatingComponent(Context context, ComponentName component, UserHandle user)
+            throws ReflectiveOperationException {
+        try {
+            int existingTaskId = findExistingTaskId(context, component, user);
+            if (existingTaskId >= 0) {
+                startTask(existingTaskId, true);
+                return;
+            }
+        } catch (ReflectiveOperationException | RuntimeException error) {
+            Log.w(TAG, "Floating startTask fallback failed for " + component, error);
+        }
+
+        Intent intent = new Intent(Intent.ACTION_MAIN)
+                .addCategory(Intent.CATEGORY_LAUNCHER)
+                .setComponent(component)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
+        try {
+            Class<?> oplusIntent = Class.forName("com.oplus.content.OplusIntent");
+            Reflect.method(oplusIntent, "setOplusFlags", Intent.class, int.class)
+                    .invoke(null, intent, 2048);
+        } catch (Throwable ignored) { }
+
+        Bundle options = launchOptions();
+        options.putInt("android:activity.mZoomLaunchFlags", 4);
+        options.putInt("android.activity.windowingMode", 100);
+        options.putInt("extra_window_mode", 100);
+
+        try {
+            Reflect.method(Context.class, "startActivityAsUser", Intent.class, Bundle.class, UserHandle.class)
+                    .invoke(context, intent, options, user);
+            return;
+        } catch (Throwable error) {
+            Log.w(TAG, "startActivityAsUser floating failed for " + component + ", trying OplusZoomWindowManager", error);
+        }
+
+        int userId = (int) Reflect.call(user, "getIdentifier");
+        launchFloatingActivity(intent, userId, context.getPackageName());
     }
 
-    static void launchFloatingActivity(Intent intent, int userId, String packageName)
+    static void launchFloatingActivity(Intent intent, int userId, String callerPackage)
             throws ReflectiveOperationException {
         Class<?> zoomManager = Class.forName("com.oplus.zoomwindow.OplusZoomWindowManager");
         Object zoom = Reflect.method(zoomManager, "getInstance").invoke(null);
-        Bundle options = floatOptions();
+        Bundle options = launchOptions();
+        options.putInt("android:activity.mZoomLaunchFlags", 4);
+        options.putInt("android.activity.windowingMode", 100);
         options.putInt("extra_window_mode", 100);
         Reflect.method(zoomManager, "startZoomWindow", Intent.class, Bundle.class,
-                int.class, String.class).invoke(zoom, intent, options, userId, packageName);
-    }
-
-    private int userId() throws ReflectiveOperationException {
-        return (int) Reflect.method(android.os.UserHandle.class, "myUserId").invoke(null);
+                int.class, String.class).invoke(zoom, intent, options, userId, callerPackage);
     }
 
     private void quickTools(Context context, boolean left) {
@@ -374,6 +407,7 @@ final class SystemActions {
             PanelAction perform) {
         RecentTaskSwitcher.dismissActivePopup();
         AppLauncherPanel.dismissActivePopup();
+        FloatingWindowPicker.dismissActivePopup();
         if (panel != null) panel.dismiss();
         panel = new AlertDialog.Builder(context)
                 .setTitle(title)
