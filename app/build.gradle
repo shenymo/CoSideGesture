@@ -12,12 +12,42 @@ android {
         targetSdk 34
         versionCode 1
         versionName "1.0"
+        resourceConfigurations += ["en", "zh-rCN"]
     }
 
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
     }
+
+    packaging {
+        dex {
+            useLegacyPackaging = true
+        }
+        resources {
+            excludes += [
+                "DebugProbesKt.bin",
+                "kotlin/**",
+                "kotlin-tooling-metadata.json",
+                "META-INF/*.version",
+                "META-INF/*.kotlin_module",
+                "META-INF/services/kotlinx.coroutines.*",
+                "META-INF/com.google.android.material_material.version",
+                "META-INF/androidx.*",
+            ]
+        }
+    }
+}
+
+configurations.configureEach {
+    exclude group: "org.jetbrains.kotlinx", module: "kotlinx-coroutines-android"
+    exclude group: "org.jetbrains.kotlinx", module: "kotlinx-coroutines-core"
+    exclude group: "org.jetbrains.kotlinx", module: "kotlinx-coroutines-core-jvm"
+    exclude group: "androidx.viewpager2"
+    exclude group: "androidx.transition"
+    exclude group: "androidx.documentfile"
+    exclude group: "androidx.localbroadcastmanager"
+    exclude group: "androidx.print"
 }
 
 dependencies {
