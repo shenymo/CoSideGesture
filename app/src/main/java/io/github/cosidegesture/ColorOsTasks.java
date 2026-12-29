@@ -7,14 +7,25 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.LauncherApps;
+import android.os.Bundle;
+import android.os.SystemClock;
 import android.os.UserHandle;
+import android.util.Log;
 
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 
 final class ColorOsTasks {
+    private static final String TAG = "CoSideTasks";
+    private static final String ATHENA_PACKAGE = "com.oplus.athena";
+    private static final String ACTION_CLEAN_RUNNING = "oplus.intent.action.REQUEST_APP_CLEAN_RUNNING";
+    private static final String ACTION_CLEAR_SPEC_APP = "oplus.intent.action.REQUEST_CLEAR_SPEC_APP";
+    private static final String CALLER_RECENTS = "com.oplus.recents";
+    private static final long ATHENA_CLEAR_SETTLE_MS = 180L;
+
     private static java.lang.reflect.Method sGetRecentTasks;
     private static java.lang.reflect.Method sRemoveTask;
     private static java.lang.reflect.Method sGetCurrentUser;
@@ -112,8 +123,10 @@ final class ColorOsTasks {
         for (RecentTaskCard card : recentTasks()) {
             if (!card.sameTask(target)) continue;
             Object service = SystemActions.activityTaskService();
-            if (!(boolean) Reflect.method(service.getClass(), "removeTask", int.class)
-                    .invoke(service, card.taskId)) {
+            ensureReflection(service);
+            boolean removed = (boolean) sRemoveTask.invoke(service, card.taskId);
+            requestAthenaClearTask(card);
+            if (!removed) {
                 throw new IllegalStateException("Cannot remove task " + card.taskId);
             }
             return;
@@ -122,23 +135,167 @@ final class ColorOsTasks {
 
     void clearUnlocked(Set<String> locked) throws ReflectiveOperationException {
         Object service = SystemActions.activityTaskService();
-        var remove = Reflect.method(service.getClass(), "removeTask", int.class);
-        var activityType = Reflect.method(TaskInfo.class, "getActivityType");
-        var displayId = Reflect.field(TaskInfo.class, "displayId");
+        ensureReflection(service);
         Set<Integer> visible = new HashSet<>();
         for (ActivityManager.RunningTaskInfo task :
                 context.getSystemService(ActivityManager.class).getRunningTasks(32)) {
-            if (displayId.getInt(task) != 0) continue;
-            int type = (int) activityType.invoke(task);
+            if (sDisplayId.getInt(task) != 0) continue;
+            int type = (int) sActivityType.invoke(task);
             if (type == 2 || visible.size() == 2) break;
             if (type == 1 && task.isVisible()) visible.add(task.taskId);
         }
-        boolean failed = false;
+        List<RecentTaskCard> toRemove = new ArrayList<>();
+        List<RecentTaskCard> toKeep = new ArrayList<>();
+        Set<Integer> removeIds = new HashSet<>();
         for (RecentTaskCard card : recentTasks()) {
-            if (!locked.contains(lockKey(card)) && !visible.contains(card.taskId)) {
-                failed |= !(boolean) remove.invoke(service, card.taskId);
+            if (locked.contains(lockKey(card)) || visible.contains(card.taskId)) {
+                toKeep.add(card);
+            } else {
+                toRemove.add(card);
+                removeIds.add(card.taskId);
+            }
+        }
+        if (toRemove.isEmpty()) return;
+
+        boolean athenaRequested = requestAthenaClearAll(toKeep, locked);
+        if (athenaRequested) {
+            SystemClock.sleep(ATHENA_CLEAR_SETTLE_MS);
+        }
+
+        boolean failed = false;
+        List<RecentTaskCard> remaining = athenaRequested ? recentTasks() : toRemove;
+        for (RecentTaskCard card : remaining) {
+            if (removeIds.contains(card.taskId)) {
+                boolean removed = (boolean) sRemoveTask.invoke(service, card.taskId);
+                if (!removed && !athenaRequested) {
+                    failed = true;
+                }
             }
         }
         if (failed) throw new IllegalStateException("Some tasks could not be removed");
+    }
+
+    private static boolean isDirectAthenaClearSupported() {
+        try {
+            Class<?> sysProps = Class.forName("android.os.SystemProperties");
+            return (boolean) Reflect.method(sysProps, "getBoolean", String.class, boolean.class)
+                    .invoke(null, "sys.oplus.athena.direct_clear_request_support", false);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static boolean requestAthenaSceneClean(Bundle clearParams) {
+        try {
+            Bundle sceneBundle = new Bundle();
+            sceneBundle.putString("action", "SCENE_SPECIAL_REQUEST");
+            sceneBundle.putString("policy", "clean");
+            sceneBundle.putBundle("clear_params", clearParams);
+            Class<?> clientClass = Class.forName("com.oplus.osense.OsenseResEventClient");
+            Object client = Reflect.method(clientClass, "getInstance").invoke(null);
+            Reflect.method(clientClass, "requestSceneAction", Bundle.class).invoke(client, sceneBundle);
+            return true;
+        } catch (Throwable error) {
+            Log.w(TAG, "OsenseResEventClient clean request failed, falling back to service", error);
+            return false;
+        }
+    }
+
+    private boolean requestAthenaClearAll(List<RecentTaskCard> keptCards, Set<String> locked) {
+        Set<String> filterPackages = new LinkedHashSet<>();
+        for (RecentTaskCard card : keptCards) {
+            if (card.lockPackageName != null && !card.lockPackageName.isEmpty()) {
+                filterPackages.add(card.lockPackageName);
+            }
+        }
+        for (String key : locked) {
+            int sep = key.lastIndexOf(':');
+            String pkg = sep > 0 ? key.substring(0, sep) : key;
+            if (!pkg.isEmpty()) filterPackages.add(pkg);
+        }
+
+        boolean singleKept = keptCards.size() == 1 && filterPackages.size() == 1;
+        RecentTaskCard singleCard = singleKept ? keptCards.get(0) : null;
+        ArrayList<String> filterList = singleKept || filterPackages.isEmpty()
+                ? null : new ArrayList<>(filterPackages);
+
+        if (isDirectAthenaClearSupported()) {
+            Bundle params = new Bundle();
+            params.putString("action", ACTION_CLEAN_RUNNING);
+            params.putString("caller_package", CALLER_RECENTS);
+            params.putBoolean("IsShowCleanFinishToast", false);
+            params.putBoolean("clear_task", true);
+            params.putBoolean("clear_system", true);
+            params.putBoolean("clean_trash", true);
+            if (singleCard != null) {
+                params.putString("KillAppFilterName", singleCard.lockPackageName);
+                params.putInt("KillAppFilterUserId", singleCard.userId);
+                params.putInt("KillAppFilterTaskId", singleCard.taskId);
+                if (singleCard.component != null) {
+                    params.putString("KillAppFilterActivityName", singleCard.component.getClassName());
+                }
+            } else if (filterList != null) {
+                params.putStringArrayList("filterapplist", filterList);
+            }
+            if (requestAthenaSceneClean(params)) {
+                return true;
+            }
+        }
+
+        try {
+            Intent intent = new Intent(ACTION_CLEAN_RUNNING);
+            intent.setPackage(ATHENA_PACKAGE);
+            intent.putExtra("caller_package", CALLER_RECENTS);
+            intent.putExtra("IsShowCleanFinishToast", false);
+            intent.putExtra("clear_task", true);
+            intent.putExtra("clear_system", true);
+            intent.putExtra("clean_trash", true);
+            if (singleCard != null) {
+                intent.putExtra("KillAppFilterName", singleCard.lockPackageName);
+                intent.putExtra("KillAppFilterUserId", singleCard.userId);
+                intent.putExtra("KillAppFilterTaskId", singleCard.taskId);
+                if (singleCard.component != null) {
+                    intent.putExtra("KillAppFilterActivityName", singleCard.component.getClassName());
+                }
+            } else if (filterList != null) {
+                intent.putStringArrayListExtra("filterapplist", filterList);
+            }
+            Context appContext = context.getApplicationContext();
+            (appContext != null ? appContext : context).startService(intent);
+            return true;
+        } catch (Throwable error) {
+            Log.w(TAG, "Cannot start com.oplus.athena clear-all service", error);
+            return false;
+        }
+    }
+
+    private void requestAthenaClearTask(RecentTaskCard card) {
+        String className = card.component != null ? card.component.getClassName() : "";
+        if (isDirectAthenaClearSupported()) {
+            Bundle params = new Bundle();
+            params.putString("action", ACTION_CLEAR_SPEC_APP);
+            params.putString("caller_package", CALLER_RECENTS);
+            params.putInt("type", 13);
+            ArrayList<String> list = new ArrayList<>(1);
+            list.add("-1|" + card.userId + "|" + card.lockPackageName + "|" + className + "|" + card.taskId);
+            params.putStringArrayList("list", list);
+            if (requestAthenaSceneClean(params)) {
+                return;
+            }
+        }
+
+        try {
+            Intent intent = new Intent(ACTION_CLEAR_SPEC_APP);
+            intent.setPackage(ATHENA_PACKAGE);
+            intent.putExtra("caller_package", CALLER_RECENTS);
+            intent.putExtra("type", 13);
+            ArrayList<String> list = new ArrayList<>(1);
+            list.add("-1|" + card.userId + "|" + card.lockPackageName + "|" + className);
+            intent.putStringArrayListExtra("list", list);
+            Context appContext = context.getApplicationContext();
+            (appContext != null ? appContext : context).startService(intent);
+        } catch (Throwable error) {
+            Log.w(TAG, "Cannot start com.oplus.athena single-task clear service for task=" + card.taskId, error);
+        }
     }
 }

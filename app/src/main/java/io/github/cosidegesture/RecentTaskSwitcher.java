@@ -141,7 +141,7 @@ public final class RecentTaskSwitcher {
         private final FrameLayout listContainer;
         private final ProgressBar loadingView;
         private final TextView emptyView;
-        private final TextView closeAllButton;
+        private final ImageButton closeAllButton;
         private boolean attached;
         private boolean visible;
         private WindowManager.LayoutParams windowParams;
@@ -266,23 +266,25 @@ public final class RecentTaskSwitcher {
             panel.addView(listContainer, new LinearLayout.LayoutParams(-1, 0, 1f));
 
             LinearLayout footer = new LinearLayout(context);
-            footer.setGravity(Gravity.CENTER_VERTICAL);
-            View spacer = new View(context);
-            footer.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1f));
-            closeAllButton = new TextView(context);
-            closeAllButton.setText(moduleContext.getString(R.string.hk_ts_close_all));
-            closeAllButton.setTextSize(11);
-            closeAllButton.setTextColor(accentColor());
-            closeAllButton.setGravity(Gravity.CENTER);
-            closeAllButton.setPadding(dp(8), 0, dp(8), 0);
+            footer.setGravity(Gravity.CENTER);
+            closeAllButton = new ImageButton(context);
+            String closeAllDesc = moduleContext.getString(R.string.hk_ts_close_all);
+            closeAllButton.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+            closeAllButton.setMinimumWidth(0);
+            closeAllButton.setMinimumHeight(0);
+            closeAllButton.setPadding(dp(6), dp(5), dp(6), dp(5));
+            closeAllButton.setContentDescription(closeAllDesc);
+            closeAllButton.setTooltipText(closeAllDesc);
             closeAllButton.setBackground(new RippleDrawable(
                     ColorStateList.valueOf(paletteColor(0x243a8885, 0x3877c6c1)),
-                    background(paletteColor(0x10287a78, 0x2077c6c1), dp(8), Color.TRANSPARENT),
+                    background(paletteColor(0x10287a78, 0x2077c6c1), dp(14), Color.TRANSPARENT),
                     null));
-            footer.addView(closeAllButton, new LinearLayout.LayoutParams(-2, dp(27)));
+            setModuleIcon(closeAllButton, R.drawable.ic_task_clear_all, android.R.drawable.ic_menu_delete);
+            closeAllButton.setImageTintList(ColorStateList.valueOf(accentColor()));
+            footer.addView(closeAllButton, new LinearLayout.LayoutParams(dp(44), dp(27)));
             setButtonFeedback(closeAllButton);
             closeAllButton.setOnClickListener(view -> closeAllTasks());
-            panel.addView(footer, new LinearLayout.LayoutParams(-1, dp(27)));
+            panel.addView(footer, new LinearLayout.LayoutParams(-1, dp(29)));
 
             int availableHeight = context.getResources().getDisplayMetrics().heightPixels;
             int rowsHeight = Math.min(dp(ROW_HEIGHT_DP * 9), Math.max(dp(ROW_HEIGHT_DP),
@@ -342,7 +344,9 @@ public final class RecentTaskSwitcher {
             updatePanelLayout();
             updateDarkMode(context.getResources().getConfiguration());
             emptyView.setText(moduleContext.getString(R.string.hk_ts_no_recent_tasks));
-            closeAllButton.setText(moduleContext.getString(R.string.hk_ts_close_all));
+            String closeAllDesc = moduleContext.getString(R.string.hk_ts_close_all);
+            closeAllButton.setContentDescription(closeAllDesc);
+            closeAllButton.setTooltipText(closeAllDesc);
             applyPendingTasks();
             if (sideChanged || rowsDirty) renderRows();
             rows.stopScroll();
@@ -931,10 +935,10 @@ public final class RecentTaskSwitcher {
             if (darkMode == nextDarkMode) return;
             darkMode = nextDarkMode;
             panel.setBackground(panelBackground());
-            closeAllButton.setTextColor(accentColor());
+            closeAllButton.setImageTintList(ColorStateList.valueOf(accentColor()));
             closeAllButton.setBackground(new RippleDrawable(
                     ColorStateList.valueOf(paletteColor(0x243a8885, 0x3877c6c1)),
-                    background(paletteColor(0x10287a78, 0x2077c6c1), dp(8), Color.TRANSPARENT),
+                    background(paletteColor(0x10287a78, 0x2077c6c1), dp(14), Color.TRANSPARENT),
                     null));
             emptyView.setTextColor(paletteColor(0xff777777, 0xffb8bec3));
             loadingView.setIndeterminateTintList(ColorStateList.valueOf(accentColor()));
