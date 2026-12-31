@@ -270,14 +270,21 @@ final class ColorOsTasks {
     }
 
     private void requestAthenaClearTask(RecentTaskCard card) {
-        String className = card.component != null ? card.component.getClassName() : "";
+        requestAthenaClearTask(context, card.taskId, card.userId, card.lockPackageName,
+                card.component != null ? card.component.getClassName() : "");
+    }
+
+    static void requestAthenaClearTask(Context context, int taskId, int userId,
+            String packageName, String className) {
+        if (packageName == null || packageName.isEmpty()) return;
+        String safeClassName = className != null ? className : "";
         if (isDirectAthenaClearSupported()) {
             Bundle params = new Bundle();
             params.putString("action", ACTION_CLEAR_SPEC_APP);
             params.putString("caller_package", CALLER_RECENTS);
             params.putInt("type", 13);
             ArrayList<String> list = new ArrayList<>(1);
-            list.add("-1|" + card.userId + "|" + card.lockPackageName + "|" + className + "|" + card.taskId);
+            list.add("-1|" + userId + "|" + packageName + "|" + safeClassName + "|" + taskId);
             params.putStringArrayList("list", list);
             if (requestAthenaSceneClean(params)) {
                 return;
@@ -290,12 +297,12 @@ final class ColorOsTasks {
             intent.putExtra("caller_package", CALLER_RECENTS);
             intent.putExtra("type", 13);
             ArrayList<String> list = new ArrayList<>(1);
-            list.add("-1|" + card.userId + "|" + card.lockPackageName + "|" + className);
+            list.add("-1|" + userId + "|" + packageName + "|" + safeClassName);
             intent.putStringArrayListExtra("list", list);
             Context appContext = context.getApplicationContext();
             (appContext != null ? appContext : context).startService(intent);
         } catch (Throwable error) {
-            Log.w(TAG, "Cannot start com.oplus.athena single-task clear service for task=" + card.taskId, error);
+            Log.w(TAG, "Cannot start com.oplus.athena single-task clear service for task=" + taskId, error);
         }
     }
 }

@@ -27,10 +27,19 @@ import android.view.KeyEvent;
 import android.widget.Toast;
 
 import java.util.ArrayList;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 final class SystemActions {
     private static final String TAG = "CoSideGesture";
     private static final int TYPE_STATUS_BAR_SUB_PANEL = 2017;
+    private static final long END_TASK_BACKGROUND_WAIT_MAX_MS = 300L;
+    private static final long END_TASK_BACKGROUND_POLL_MS = 25L;
+    private static final ExecutorService CLEANUP_WORKER = Executors.newSingleThreadExecutor(runnable -> {
+        Thread thread = new Thread(runnable, "CoSideEndTask");
+        thread.setDaemon(true);
+        return thread;
+    });
     private final ClassLoader loader;
     private final Handler main = new Handler(Looper.getMainLooper());
     private AlertDialog panel;
@@ -65,13 +74,7 @@ final class SystemActions {
                     case RECENTS -> Reflect.call(commandQueue(), "toggleRecentApps");
                     case LOCK -> Reflect.method(PowerManager.class, "goToSleep", long.class)
                             .invoke(context.getSystemService(PowerManager.class), SystemClock.uptimeMillis());
-                    case END_TASK -> {
-                        var task = currentTask(context);
-                        if (task != null) {
-                            Object service = activityTaskService();
-                            Reflect.method(service.getClass(), "removeTask", int.class).invoke(service, task.taskId);
-                        }
-                    }
+                    case END_TASK -> endCurrentTask(context);
                     case OPEN_APP, OPEN_ACTIVITY, OPEN_LINK, INTENT_URI -> {
                         Intent intent = targetIntent(context, selection);
                         if (intent != null) context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
@@ -150,6 +153,64 @@ final class SystemActions {
         var task = foregroundTask(context);
         return task != null && (int) Reflect.call(task, "getActivityType") == 1 && task.taskId >= 0
                 ? task : null;
+    }
+
+    private void endCurrentTask(Context context) throws ReflectiveOperationException {
+        var task = currentTask(context);
+        if (task == null) return;
+        String packageName = taskPackageName(task);
+        if ("com.android.systemui".equals(packageName)) return;
+
+        int taskId = task.taskId;
+        int userId = taskUserId(task);
+        ComponentName base = task.baseIntent != null ? task.baseIntent.getComponent() : null;
+        ComponentName component = task.topActivity != null ? task.topActivity
+                : task.baseActivity != null ? task.baseActivity : base;
+        String className = component != null ? component.getClassName() : "";
+
+        Object service = activityTaskService();
+        Reflect.method(service.getClass(), "removeTask", int.class).invoke(service, taskId);
+
+        if (packageName == null || packageName.isEmpty()) return;
+        Context appContext = context.getApplicationContext();
+        Context clearContext = appContext != null ? appContext : context;
+        CLEANUP_WORKER.execute(() -> {
+            waitUntilTaskLeavesForeground(clearContext, taskId, packageName);
+            ColorOsTasks.requestAthenaClearTask(clearContext, taskId, userId, packageName, className);
+        });
+    }
+
+    private static String taskPackageName(TaskInfo task) {
+        ComponentName base = task.baseIntent != null ? task.baseIntent.getComponent() : null;
+        if (base != null) return base.getPackageName();
+        if (task.baseIntent != null && task.baseIntent.getPackage() != null) {
+            return task.baseIntent.getPackage();
+        }
+        if (task.baseActivity != null) return task.baseActivity.getPackageName();
+        if (task.topActivity != null) return task.topActivity.getPackageName();
+        return null;
+    }
+
+    private static int taskUserId(TaskInfo task) {
+        try {
+            return Reflect.field(TaskInfo.class, "userId").getInt(task);
+        } catch (ReflectiveOperationException ignored) {
+            try {
+                return (int) Reflect.method(ActivityManager.class, "getCurrentUser").invoke(null);
+            } catch (ReflectiveOperationException ignoredAgain) {
+                return 0;
+            }
+        }
+    }
+
+    private static void waitUntilTaskLeavesForeground(Context context, int taskId, String packageName) {
+        long deadline = SystemClock.uptimeMillis() + END_TASK_BACKGROUND_WAIT_MAX_MS;
+        while (SystemClock.uptimeMillis() < deadline) {
+            ActivityManager.RunningTaskInfo top = foregroundTask(context);
+            if (top == null) return;
+            if (top.taskId != taskId && !packageName.equals(taskPackageName(top))) return;
+            SystemClock.sleep(END_TASK_BACKGROUND_POLL_MS);
+        }
     }
 
     static boolean isHomeForeground(Context context) throws ReflectiveOperationException {
