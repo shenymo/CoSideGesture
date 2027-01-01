@@ -9,8 +9,10 @@ import android.content.res.ColorStateList;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Insets;
 import android.graphics.Paint;
 import android.graphics.PixelFormat;
+import android.graphics.Rect;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
@@ -27,6 +29,8 @@ import android.view.HapticFeedbackConstants;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewTreeObserver;
+import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
@@ -126,12 +130,16 @@ public final class RecentTaskSwitcher {
         private boolean fromLeft;
         private float anchorY;
         private boolean darkMode;
+        private int lastOrientation;
+        private boolean layoutLandscape;
+        private int preDrawAlignRetries;
+        private boolean preDrawPending;
         private final WindowManager windowManager;
         private final List<TaskEntry> entries = new ArrayList<>();
         private final Set<String> lockedApps;
         private final BroadcastReceiver configurationReceiver = new BroadcastReceiver() {
             @Override public void onReceive(Context receiverContext, Intent intent) {
-                updateDarkMode(root.getResources().getConfiguration());
+                handleConfigurationChanged(root.getResources().getConfiguration());
             }
         };
         private final FrameLayout root;
@@ -175,15 +183,17 @@ public final class RecentTaskSwitcher {
             closeTaskDesc = moduleContext.getString(R.string.hk_ts_close_task);
             tasks = new ColorOsTasks(context);
             lockedApps = tasks.lockedApps();
-            darkMode = (context.getResources().getConfiguration().uiMode
+            Configuration initialConfig = context.getResources().getConfiguration();
+            darkMode = (initialConfig.uiMode
                     & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
+            lastOrientation = initialConfig.orientation;
             windowManager = (WindowManager) context.getSystemService(Context.WINDOW_SERVICE);
 
             root = new FrameLayout(context) {
                 @Override
                 protected void onConfigurationChanged(Configuration configuration) {
                     super.onConfigurationChanged(configuration);
-                    updateDarkMode(configuration);
+                    handleConfigurationChanged(configuration);
                 }
 
                 @Override
@@ -286,10 +296,8 @@ public final class RecentTaskSwitcher {
             closeAllButton.setOnClickListener(view -> closeAllTasks());
             panel.addView(footer, new LinearLayout.LayoutParams(-1, dp(29)));
 
-            int availableHeight = context.getResources().getDisplayMetrics().heightPixels;
-            int rowsHeight = Math.min(dp(ROW_HEIGHT_DP * 9), Math.max(dp(ROW_HEIGHT_DP),
-                    (int) (availableHeight / 3f) - dp(33)));
-            listContainer.setLayoutParams(new LinearLayout.LayoutParams(-1, rowsHeight));
+            listContainer.setLayoutParams(new LinearLayout.LayoutParams(-1, dp(ROW_HEIGHT_DP * 4)));
+            updatePanelLayout();
             updateListState();
         }
 
@@ -355,62 +363,180 @@ public final class RecentTaskSwitcher {
             panel.setVisibility(View.VISIBLE);
             root.setVisibility(View.VISIBLE);
             root.requestFocus();
-            panel.removeCallbacks(showAnimation);
-            panel.post(showAnimation);
+            scheduleShowAnimation();
             loadTasksAsync();
             updateListState();
         }
 
-        private final Runnable showAnimation = () -> {
-            if (!isCurrent()) return;
-            alignToGestureAnchor();
-            animateIn();
+        private final ViewTreeObserver.OnPreDrawListener showPreDrawListener = new ViewTreeObserver.OnPreDrawListener() {
+            @Override public boolean onPreDraw() {
+                if (!isCurrent()) {
+                    clearShowPreDrawListener();
+                    return true;
+                }
+                if (alignToGestureAnchor() && preDrawAlignRetries < 2) {
+                    preDrawAlignRetries++;
+                    return false;
+                }
+                clearShowPreDrawListener();
+                animateIn();
+                return true;
+            }
         };
+
+        private void scheduleShowAnimation() {
+            clearShowPreDrawListener();
+            preDrawAlignRetries = 0;
+            preDrawPending = true;
+            panel.getViewTreeObserver().addOnPreDrawListener(showPreDrawListener);
+            panel.invalidate();
+        }
+
+        private void clearShowPreDrawListener() {
+            if (!preDrawPending) return;
+            preDrawPending = false;
+            ViewTreeObserver observer = panel.getViewTreeObserver();
+            if (observer.isAlive()) observer.removeOnPreDrawListener(showPreDrawListener);
+        }
 
         private void prepareLayout() {
             if (visible) return;
-            int width = context.getResources().getDisplayMetrics().widthPixels;
-            int height = context.getResources().getDisplayMetrics().heightPixels;
-            root.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
-                    View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY));
-            root.layout(0, 0, width, height);
+            Rect bounds = displayBounds();
+            root.measure(View.MeasureSpec.makeMeasureSpec(bounds.width(), View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(bounds.height(), View.MeasureSpec.EXACTLY));
+            root.layout(0, 0, bounds.width(), bounds.height());
         }
 
         private void updatePanelLayout() {
-            int screenWidth = context.getResources().getDisplayMetrics().widthPixels;
-            int panelWidth = Math.min(dp(160), Math.max(dp(147), screenWidth - dp(22)));
-            FrameLayout.LayoutParams panelParams = (FrameLayout.LayoutParams) panel.getLayoutParams();
-            panelParams.width = panelWidth;
-            panelParams.gravity = Gravity.TOP | (fromLeft ? Gravity.LEFT : Gravity.RIGHT);
-            panel.setLayoutParams(panelParams);
-
-            int availableHeight = context.getResources().getDisplayMetrics().heightPixels;
-            int rowsHeight = Math.min(dp(ROW_HEIGHT_DP * 9), Math.max(dp(ROW_HEIGHT_DP),
-                    (int) (availableHeight / 3f) - dp(33)));
-            LinearLayout.LayoutParams scrollParams = (LinearLayout.LayoutParams) listContainer.getLayoutParams();
-            scrollParams.height = rowsHeight;
-            listContainer.setLayoutParams(scrollParams);
+            Rect bounds = displayBounds();
+            applyPanelSizing(bounds.width(), bounds.height());
         }
 
-        private void alignToGestureAnchor() {
-            if (!attached || root.getHeight() <= 0 || panel.getHeight() <= 0) return;
+        private boolean applyPanelSizing(int screenWidth, int screenHeight) {
+            boolean landscape = screenWidth > screenHeight;
+            layoutLandscape = landscape;
+
+            Insets cutout = currentCutoutInsets();
+            int leftMargin = fromLeft ? Math.max(dp(8), cutout.left + dp(6)) : dp(8);
+            int rightMargin = !fromLeft ? Math.max(dp(8), cutout.right + dp(6)) : dp(8);
+            int panelWidth;
+            int rowsHeight;
+            if (landscape) {
+                int maxAllowedWidth = Math.max(dp(154), screenWidth - leftMargin - rightMargin - dp(16));
+                panelWidth = Math.min(dp(172), maxAllowedWidth);
+                Insets safe = currentVerticalSafeInsets();
+                int safeTop = Math.max(dp(12), safe.top + dp(6));
+                int safeBottom = Math.max(dp(16), safe.bottom + dp(6));
+                int chromeHeight = dp(35);
+                int maxPanelHeight = Math.max(dp(ROW_HEIGHT_DP) + chromeHeight,
+                        screenHeight - safeTop - safeBottom);
+                int targetPanelHeight = Math.min(maxPanelHeight, Math.round(screenHeight * 0.68f));
+                int maxRowsHeight = Math.max(dp(ROW_HEIGHT_DP), maxPanelHeight - chromeHeight);
+                rowsHeight = Math.min(dp(ROW_HEIGHT_DP * 8),
+                        Math.min(maxRowsHeight, Math.max(dp(ROW_HEIGHT_DP * 2), targetPanelHeight - chromeHeight)));
+            } else {
+                panelWidth = Math.min(dp(160),
+                        Math.max(dp(147), screenWidth - leftMargin - rightMargin - dp(6)));
+                rowsHeight = Math.min(dp(ROW_HEIGHT_DP * 9), Math.max(dp(ROW_HEIGHT_DP),
+                        (int) (screenHeight / 3f) - dp(33)));
+            }
+
+            boolean changed = false;
+            int targetGravity = Gravity.TOP | (fromLeft ? Gravity.LEFT : Gravity.RIGHT);
+            FrameLayout.LayoutParams panelParams = (FrameLayout.LayoutParams) panel.getLayoutParams();
+            if (panelParams.width != panelWidth || panelParams.gravity != targetGravity
+                    || panelParams.leftMargin != leftMargin || panelParams.rightMargin != rightMargin) {
+                panelParams.width = panelWidth;
+                panelParams.gravity = targetGravity;
+                panelParams.leftMargin = leftMargin;
+                panelParams.rightMargin = rightMargin;
+                panel.setLayoutParams(panelParams);
+                changed = true;
+            }
+
+            LinearLayout.LayoutParams scrollParams = (LinearLayout.LayoutParams) listContainer.getLayoutParams();
+            if (scrollParams.height != rowsHeight) {
+                scrollParams.height = rowsHeight;
+                listContainer.setLayoutParams(scrollParams);
+                changed = true;
+            }
+            return changed;
+        }
+
+        private boolean alignToGestureAnchor() {
+            if (!attached || root.getHeight() <= 0 || panel.getHeight() <= 0) return false;
+            if (applyPanelSizing(root.getWidth(), root.getHeight())) {
+                return true;
+            }
             FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) panel.getLayoutParams();
             int targetGravity = Gravity.TOP | (fromLeft ? Gravity.LEFT : Gravity.RIGHT);
-            int maxTop = Math.max(0, root.getHeight() - panel.getHeight());
-            int targetTop = Math.max(0, Math.min(maxTop,
-                    Math.round(anchorY - panel.getHeight() / 2f)));
+            int targetTop;
+            if (layoutLandscape) {
+                Insets safe = currentVerticalSafeInsets();
+                int minTop = Math.max(dp(12), safe.top + dp(6));
+                int safeBottom = Math.max(dp(16), safe.bottom + dp(6));
+                int maxTop = Math.max(minTop, root.getHeight() - panel.getHeight() - safeBottom);
+                int centeredTop = Math.round((root.getHeight() - panel.getHeight()) / 2f);
+                targetTop = Math.max(minTop, Math.min(maxTop, centeredTop));
+            } else {
+                int maxTop = Math.max(0, root.getHeight() - panel.getHeight());
+                targetTop = Math.max(0, Math.min(maxTop,
+                        Math.round(anchorY - panel.getHeight() / 2f)));
+            }
             if (params.gravity != targetGravity || params.topMargin != targetTop) {
                 params.gravity = targetGravity;
                 params.topMargin = targetTop;
                 panel.setLayoutParams(params);
+                return true;
             }
+            return false;
+        }
+
+        private Rect displayBounds() {
+            if (Build.VERSION.SDK_INT >= 30) {
+                Rect bounds = windowManager.getMaximumWindowMetrics().getBounds();
+                if (bounds.width() > 0 && bounds.height() > 0) return bounds;
+            }
+            android.util.DisplayMetrics metrics = context.getResources().getDisplayMetrics();
+            return new Rect(0, 0, metrics.widthPixels, metrics.heightPixels);
+        }
+
+        private WindowInsets currentWindowInsets() {
+            WindowInsets insets = root.getRootWindowInsets();
+            if (insets != null) return insets;
+            if (Build.VERSION.SDK_INT >= 30) {
+                return windowManager.getCurrentWindowMetrics().getWindowInsets();
+            }
+            return null;
+        }
+
+        private Insets currentCutoutInsets() {
+            if (Build.VERSION.SDK_INT >= 30) {
+                WindowInsets insets = currentWindowInsets();
+                if (insets != null) {
+                    return insets.getInsets(WindowInsets.Type.displayCutout());
+                }
+            }
+            return Insets.NONE;
+        }
+
+        private Insets currentVerticalSafeInsets() {
+            if (Build.VERSION.SDK_INT >= 30) {
+                WindowInsets insets = currentWindowInsets();
+                if (insets != null) {
+                    return insets.getInsets(WindowInsets.Type.systemBars()
+                            | WindowInsets.Type.displayCutout());
+                }
+            }
+            return Insets.NONE;
         }
 
         private void animateIn() {
             if (!attached) return;
             animatingIn = true;
+            int panelTop = ((FrameLayout.LayoutParams) panel.getLayoutParams()).topMargin;
             panel.setPivotX(fromLeft ? 0f : panel.getWidth());
-            panel.setPivotY(Math.max(0f, Math.min(panel.getHeight(), anchorY - panel.getTop())));
+            panel.setPivotY(Math.max(0f, Math.min(panel.getHeight(), anchorY - panelTop)));
             panel.setScaleX(0.08f);
             panel.setScaleY(0.28f);
             panel.setAlpha(0.9f);
@@ -929,6 +1055,14 @@ public final class RecentTaskSwitcher {
                     paletteColor(0x24000000, 0x38ffffff));
         }
 
+        private void handleConfigurationChanged(Configuration configuration) {
+            updateDarkMode(configuration);
+            if (configuration.orientation != lastOrientation) {
+                lastOrientation = configuration.orientation;
+                if (visible) closeImmediately();
+            }
+        }
+
         private void updateDarkMode(Configuration configuration) {
             boolean nextDarkMode = (configuration.uiMode & Configuration.UI_MODE_NIGHT_MASK)
                     == Configuration.UI_MODE_NIGHT_YES;
@@ -1156,7 +1290,7 @@ public final class RecentTaskSwitcher {
             if (!visible || closing) return;
             closing = true;
             animatingIn = false;
-            panel.removeCallbacks(showAnimation);
+            clearShowPreDrawListener();
             panel.animate().withEndAction(null).cancel();
             panel.setPivotX(fromLeft ? 0f : panel.getWidth());
             panel.setPivotY(Math.max(0f, Math.min(panel.getHeight(), anchorY - panel.getTop())));
@@ -1169,7 +1303,7 @@ public final class RecentTaskSwitcher {
 
         private void closeImmediately() {
             animatingIn = false;
-            panel.removeCallbacks(showAnimation);
+            clearShowPreDrawListener();
             panel.animate().withEndAction(null).cancel();
             if (attached) finishClose();
         }
@@ -1178,7 +1312,7 @@ public final class RecentTaskSwitcher {
             visible = false;
             closing = false;
             animatingIn = false;
-            panel.removeCallbacks(showAnimation);
+            clearShowPreDrawListener();
             panel.animate().withEndAction(null).cancel();
             rows.stopScroll();
             root.cancelPendingInputEvents();

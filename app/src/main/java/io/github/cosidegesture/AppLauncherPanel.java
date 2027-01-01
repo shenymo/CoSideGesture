@@ -15,7 +15,9 @@ import android.content.res.Resources;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Insets;
 import android.graphics.PixelFormat;
+import android.graphics.Rect;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.LayerDrawable;
@@ -34,6 +36,9 @@ import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewConfiguration;
+import android.view.ViewGroup;
+import android.view.ViewTreeObserver;
+import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.view.animation.PathInterpolator;
 import android.widget.EditText;
@@ -309,6 +314,11 @@ public final class AppLauncherPanel {
         private final FrameLayout root;
         private final LinearLayout panel;
         private final AssistantPanelBlur panelBlur;
+        private final FrameLayout searchArea;
+        private final FrameLayout resultArea;
+        private final LinearLayout keyboard;
+        private final LinearLayout inputColumn;
+        private final View columnDivider;
         private final EditText search;
         private final TextView clearSearch;
         private final TextView resultMessage;
@@ -329,6 +339,12 @@ public final class AppLauncherPanel {
         private int queryGeneration;
         private long iconCacheGeneration = -1;
         private boolean darkMode;
+        private int lastOrientation;
+        private boolean layoutBuilt;
+        private boolean layoutLandscape;
+        private boolean layoutFromLeft;
+        private int preDrawAlignRetries;
+        private boolean preDrawPending;
         private boolean attached;
         private boolean visible;
         private WindowManager.LayoutParams windowParams;
@@ -345,13 +361,15 @@ public final class AppLauncherPanel {
             this.context = context;
             this.moduleContext = moduleContext;
             ensurePackageReceiver(context);
-            darkMode = isNightMode(context.getResources().getConfiguration());
+            Configuration initialConfig = context.getResources().getConfiguration();
+            darkMode = isNightMode(initialConfig);
+            lastOrientation = initialConfig.orientation;
             windowManager = (WindowManager) context.getSystemService(Context.WINDOW_SERVICE);
 
             root = new FrameLayout(context) {
                 @Override protected void onConfigurationChanged(Configuration configuration) {
                     super.onConfigurationChanged(configuration);
-                    updateDarkMode(configuration);
+                    handleConfigurationChanged(configuration);
                 }
 
                 @Override public boolean dispatchKeyEvent(KeyEvent event) {
@@ -378,9 +396,7 @@ public final class AppLauncherPanel {
             panel.setElevation(dp(7));
             panel.setOnClickListener(view -> { });
             panel.setVisibility(View.INVISIBLE);
-            int screenWidth = context.getResources().getDisplayMetrics().widthPixels;
-            int width = Math.min(dp(193), Math.max(dp(165), screenWidth - dp(22)));
-            FrameLayout.LayoutParams panelParams = new FrameLayout.LayoutParams(width,
+            FrameLayout.LayoutParams panelParams = new FrameLayout.LayoutParams(dp(193),
                     FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP | (fromLeft ? Gravity.LEFT : Gravity.RIGHT));
             panelParams.leftMargin = dp(8);
             panelParams.rightMargin = dp(8);
@@ -405,7 +421,7 @@ public final class AppLauncherPanel {
                 updateSearch();
                 scheduleSearch();
             });
-            FrameLayout searchArea = new FrameLayout(context);
+            searchArea = new FrameLayout(context);
             searchArea.addView(search, new FrameLayout.LayoutParams(-1, -1));
             clearSearch = new TextView(context);
             clearSearch.setText("×");
@@ -417,9 +433,8 @@ public final class AppLauncherPanel {
             clearSearch.setOnClickListener(view -> search.performClick());
             searchArea.addView(clearSearch,
                     new FrameLayout.LayoutParams(dp(32), -1, Gravity.RIGHT));
-            panel.addView(searchArea, new LinearLayout.LayoutParams(-1, dp(32)));
 
-            FrameLayout resultArea = new FrameLayout(context);
+            resultArea = new FrameLayout(context);
             resultMessage = new TextView(context);
             resultMessage.setTextSize(12);
             resultMessage.setTextColor(paletteColor(0xff7d8589, 0xffaeb6ba));
@@ -433,17 +448,20 @@ public final class AppLauncherPanel {
             adapter = new AppAdapter();
             resultGrid.setAdapter(adapter);
             resultArea.addView(resultGrid, new FrameLayout.LayoutParams(-1, -1));
-            LinearLayout.LayoutParams scrollParams = new LinearLayout.LayoutParams(-1, dp(108));
-            scrollParams.topMargin = dp(4);
-            scrollParams.bottomMargin = dp(4);
-            panel.addView(resultArea, scrollParams);
 
-            LinearLayout keyboard = new LinearLayout(context);
+            keyboard = new LinearLayout(context);
             keyboard.setOrientation(LinearLayout.VERTICAL);
             addKeyRow(keyboard, new String[]{"QW", "ER", "TY", "UI", "OP"});
             addKeyRow(keyboard, new String[]{"AS", "DF", "GH", "JK", "L"});
             addKeyRow(keyboard, new String[]{"ZX", "CV", "BN", "M"});
-            panel.addView(keyboard, new LinearLayout.LayoutParams(-1, dp(108)));
+
+            inputColumn = new LinearLayout(context);
+            inputColumn.setOrientation(LinearLayout.VERTICAL);
+
+            columnDivider = new View(context);
+            columnDivider.setBackgroundColor(paletteColor(0x18000000, 0x26ffffff));
+
+            updatePanelLayout();
         }
 
         void prepare() {
@@ -451,11 +469,10 @@ public final class AppLauncherPanel {
             updatePanelLayout();
             if (!attachWindow()) return;
             ensureAppsLoaded();
-            int width = context.getResources().getDisplayMetrics().widthPixels;
-            int height = context.getResources().getDisplayMetrics().heightPixels;
-            root.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
-                    View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY));
-            root.layout(0, 0, width, height);
+            Rect bounds = displayBounds();
+            root.measure(View.MeasureSpec.makeMeasureSpec(bounds.width(), View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(bounds.height(), View.MeasureSpec.EXACTLY));
+            root.layout(0, 0, bounds.width(), bounds.height());
         }
 
         private boolean attachWindow() {
@@ -509,19 +526,41 @@ public final class AppLauncherPanel {
             panel.setVisibility(View.VISIBLE);
             root.setVisibility(View.VISIBLE);
             root.requestFocus();
-            panel.removeCallbacks(showAnimation);
-            panel.post(showAnimation);
+            scheduleShowAnimation();
         }
 
-        private final Runnable showAnimation = this::showPanel;
         private final Runnable startBlur = this::startPanelBlur;
+        private final ViewTreeObserver.OnPreDrawListener showPreDrawListener = new ViewTreeObserver.OnPreDrawListener() {
+            @Override public boolean onPreDraw() {
+                if (!isCurrent()) {
+                    clearShowPreDrawListener();
+                    return true;
+                }
+                if (alignToGestureAnchor() && preDrawAlignRetries < 2) {
+                    preDrawAlignRetries++;
+                    return false;
+                }
+                clearShowPreDrawListener();
+                animateIn();
+                panel.removeCallbacks(startBlur);
+                panel.postOnAnimation(startBlur);
+                return true;
+            }
+        };
 
-        private void showPanel() {
-            if (!isCurrent()) return;
-            alignToGestureAnchor();
-            animateIn();
-            panel.removeCallbacks(startBlur);
-            panel.postOnAnimation(startBlur);
+        private void scheduleShowAnimation() {
+            clearShowPreDrawListener();
+            preDrawAlignRetries = 0;
+            preDrawPending = true;
+            panel.getViewTreeObserver().addOnPreDrawListener(showPreDrawListener);
+            panel.invalidate();
+        }
+
+        private void clearShowPreDrawListener() {
+            if (!preDrawPending) return;
+            preDrawPending = false;
+            ViewTreeObserver observer = panel.getViewTreeObserver();
+            if (observer.isAlive()) observer.removeOnPreDrawListener(showPreDrawListener);
         }
 
         private void startPanelBlur() {
@@ -529,12 +568,128 @@ public final class AppLauncherPanel {
         }
 
         private void updatePanelLayout() {
-            int screenWidth = context.getResources().getDisplayMetrics().widthPixels;
-            int width = Math.min(dp(193), Math.max(dp(165), screenWidth - dp(22)));
+            Rect bounds = displayBounds();
+            int screenWidth = bounds.width();
+            int screenHeight = bounds.height();
+            boolean landscape = screenWidth > screenHeight;
+            applyPanelStructure(landscape);
+
+            Insets cutout = currentCutoutInsets();
+            int leftMargin = fromLeft ? Math.max(dp(8), cutout.left + dp(6)) : dp(8);
+            int rightMargin = !fromLeft ? Math.max(dp(8), cutout.right + dp(6)) : dp(8);
+            int width;
+            if (landscape) {
+                int maxAllowed = Math.max(dp(260), screenWidth - leftMargin - rightMargin - dp(12));
+                width = Math.min(dp(376), maxAllowed);
+            } else {
+                width = Math.min(dp(193), Math.max(dp(165), screenWidth - leftMargin - rightMargin - dp(6)));
+            }
             FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) panel.getLayoutParams();
             params.width = width;
+            params.leftMargin = leftMargin;
+            params.rightMargin = rightMargin;
             params.gravity = Gravity.TOP | (fromLeft ? Gravity.LEFT : Gravity.RIGHT);
             panel.setLayoutParams(params);
+        }
+
+        private void applyPanelStructure(boolean landscape) {
+            if (layoutBuilt && layoutLandscape == landscape && (!landscape || layoutFromLeft == fromLeft)) {
+                return;
+            }
+            layoutBuilt = true;
+            layoutLandscape = landscape;
+            layoutFromLeft = fromLeft;
+
+            panel.removeAllViews();
+            inputColumn.removeAllViews();
+            detachFromParent(searchArea);
+            detachFromParent(resultArea);
+            detachFromParent(keyboard);
+            detachFromParent(inputColumn);
+            detachFromParent(columnDivider);
+
+            if (landscape) {
+                panel.setOrientation(LinearLayout.HORIZONTAL);
+                panel.setPadding(dp(6), dp(6), dp(6), dp(6));
+
+                inputColumn.addView(searchArea, new LinearLayout.LayoutParams(-1, dp(32)));
+                LinearLayout.LayoutParams kbParams = new LinearLayout.LayoutParams(-1, dp(108));
+                kbParams.topMargin = dp(6);
+                inputColumn.addView(keyboard, kbParams);
+
+                int contentHeight = dp(146);
+                LinearLayout.LayoutParams inputParams = new LinearLayout.LayoutParams(0, contentHeight, 1.06f);
+                LinearLayout.LayoutParams dividerParams = new LinearLayout.LayoutParams(dp(1), dp(132));
+                dividerParams.gravity = Gravity.CENTER_VERTICAL;
+                dividerParams.leftMargin = dp(5);
+                dividerParams.rightMargin = dp(5);
+                LinearLayout.LayoutParams resultParams = new LinearLayout.LayoutParams(0, contentHeight, 1f);
+
+                if (fromLeft) {
+                    panel.addView(inputColumn, inputParams);
+                    panel.addView(columnDivider, dividerParams);
+                    panel.addView(resultArea, resultParams);
+                } else {
+                    panel.addView(resultArea, resultParams);
+                    panel.addView(columnDivider, dividerParams);
+                    panel.addView(inputColumn, inputParams);
+                }
+            } else {
+                panel.setOrientation(LinearLayout.VERTICAL);
+                panel.setPadding(dp(5), dp(5), dp(5), dp(5));
+
+                panel.addView(searchArea, new LinearLayout.LayoutParams(-1, dp(32)));
+                LinearLayout.LayoutParams scrollParams = new LinearLayout.LayoutParams(-1, dp(108));
+                scrollParams.topMargin = dp(4);
+                scrollParams.bottomMargin = dp(4);
+                panel.addView(resultArea, scrollParams);
+                panel.addView(keyboard, new LinearLayout.LayoutParams(-1, dp(108)));
+            }
+        }
+
+        private static void detachFromParent(View view) {
+            if (view.getParent() instanceof ViewGroup parent) {
+                parent.removeView(view);
+            }
+        }
+
+        private Rect displayBounds() {
+            if (Build.VERSION.SDK_INT >= 30) {
+                Rect bounds = windowManager.getMaximumWindowMetrics().getBounds();
+                if (bounds.width() > 0 && bounds.height() > 0) return bounds;
+            }
+            android.util.DisplayMetrics metrics = context.getResources().getDisplayMetrics();
+            return new Rect(0, 0, metrics.widthPixels, metrics.heightPixels);
+        }
+
+        private WindowInsets currentWindowInsets() {
+            WindowInsets insets = root.getRootWindowInsets();
+            if (insets != null) return insets;
+            if (Build.VERSION.SDK_INT >= 30) {
+                return windowManager.getCurrentWindowMetrics().getWindowInsets();
+            }
+            return null;
+        }
+
+        private Insets currentCutoutInsets() {
+            if (Build.VERSION.SDK_INT >= 30) {
+                WindowInsets insets = currentWindowInsets();
+                if (insets != null) {
+                    return insets.getInsets(WindowInsets.Type.displayCutout());
+                }
+            }
+            return Insets.NONE;
+        }
+
+        private Insets currentVerticalSafeInsets() {
+            if (Build.VERSION.SDK_INT >= 30) {
+                WindowInsets insets = currentWindowInsets();
+                if (insets != null) {
+                    return insets.getInsets(WindowInsets.Type.systemBars()
+                            | WindowInsets.Type.displayCutout());
+                }
+            }
+            return Insets.NONE;
         }
 
         private void addKeyRow(LinearLayout keyboard, String[] keys) {
@@ -1059,19 +1214,58 @@ public final class AppLauncherPanel {
             if (!indexRequested) loadAppsAsync();
         }
 
-        private void alignToGestureAnchor() {
-            if (!attached || root.getHeight() <= 0 || panel.getHeight() <= 0) return;
+        private boolean alignToGestureAnchor() {
+            if (!attached || root.getHeight() <= 0 || panel.getHeight() <= 0) return false;
+            boolean landscape = root.getWidth() > root.getHeight();
+            if (landscape != layoutLandscape || (landscape && layoutFromLeft != fromLeft)) {
+                updatePanelLayout();
+                return true;
+            }
             FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) panel.getLayoutParams();
-            params.gravity = Gravity.TOP | (fromLeft ? Gravity.LEFT : Gravity.RIGHT);
-            int maxTop = Math.max(0, root.getHeight() - panel.getHeight());
-            params.topMargin = Math.max(0, Math.min(maxTop,
-                    Math.round(anchorY - panel.getHeight() / 2f)));
-            panel.setLayoutParams(params);
+            int targetGravity = Gravity.TOP | (fromLeft ? Gravity.LEFT : Gravity.RIGHT);
+            Insets cutout = currentCutoutInsets();
+            int targetLeftMargin = fromLeft ? Math.max(dp(8), cutout.left + dp(6)) : dp(8);
+            int targetRightMargin = !fromLeft ? Math.max(dp(8), cutout.right + dp(6)) : dp(8);
+            int targetWidth;
+            if (landscape) {
+                int maxAllowed = Math.max(dp(260),
+                        root.getWidth() - targetLeftMargin - targetRightMargin - dp(12));
+                targetWidth = Math.min(dp(376), maxAllowed);
+            } else {
+                targetWidth = Math.min(dp(193),
+                        Math.max(dp(165), root.getWidth() - targetLeftMargin - targetRightMargin - dp(6)));
+            }
+            int targetTop;
+            if (landscape) {
+                Insets safe = currentVerticalSafeInsets();
+                int minTop = Math.max(dp(12), safe.top + dp(6));
+                int safeBottom = Math.max(dp(16), safe.bottom + dp(6));
+                int maxTop = Math.max(minTop, root.getHeight() - panel.getHeight() - safeBottom);
+                int desiredTop = Math.round(root.getHeight() * 0.55f - panel.getHeight() / 2f);
+                targetTop = Math.max(minTop, Math.min(maxTop, desiredTop));
+            } else {
+                int maxTop = Math.max(0, root.getHeight() - panel.getHeight());
+                targetTop = Math.max(0, Math.min(maxTop,
+                        Math.round(anchorY - panel.getHeight() / 2f)));
+            }
+            if (params.gravity != targetGravity || params.topMargin != targetTop
+                    || params.leftMargin != targetLeftMargin || params.rightMargin != targetRightMargin
+                    || params.width != targetWidth) {
+                params.gravity = targetGravity;
+                params.topMargin = targetTop;
+                params.leftMargin = targetLeftMargin;
+                params.rightMargin = targetRightMargin;
+                params.width = targetWidth;
+                panel.setLayoutParams(params);
+                return true;
+            }
+            return false;
         }
 
         private void animateIn() {
+            int panelTop = ((FrameLayout.LayoutParams) panel.getLayoutParams()).topMargin;
             panel.setPivotX(fromLeft ? 0f : panel.getWidth());
-            panel.setPivotY(Math.max(0f, Math.min(panel.getHeight(), anchorY - panel.getTop())));
+            panel.setPivotY(Math.max(0f, Math.min(panel.getHeight(), anchorY - panelTop)));
             panel.setScaleX(0.08f);
             panel.setScaleY(0.28f);
             panel.setAlpha(0.9f);
@@ -1106,7 +1300,7 @@ public final class AppLauncherPanel {
             queryGeneration++;
             synchronized (searchLock) { pendingSearch = null; }
             cancelHold();
-            panel.removeCallbacks(showAnimation);
+            clearShowPreDrawListener();
             panel.removeCallbacks(startBlur);
             panel.animate().withEndAction(null).cancel();
             panel.setPivotX(fromLeft ? 0f : panel.getWidth());
@@ -1118,7 +1312,7 @@ public final class AppLauncherPanel {
         }
 
         private void closeImmediately() {
-            panel.removeCallbacks(showAnimation);
+            clearShowPreDrawListener();
             panel.removeCallbacks(startBlur);
             panel.animate().withEndAction(null).cancel();
             if (attached) finishClose();
@@ -1130,7 +1324,7 @@ public final class AppLauncherPanel {
             queryGeneration++;
             synchronized (searchLock) { pendingSearch = null; }
             cancelHold();
-            panel.removeCallbacks(showAnimation);
+            clearShowPreDrawListener();
             panel.removeCallbacks(startBlur);
             panel.animate().withEndAction(null).cancel();
             resultGrid.stopScroll();
@@ -1182,12 +1376,21 @@ public final class AppLauncherPanel {
             return (configuration.uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
         }
 
+        private void handleConfigurationChanged(Configuration configuration) {
+            updateDarkMode(configuration);
+            if (configuration.orientation != lastOrientation) {
+                lastOrientation = configuration.orientation;
+                if (visible) closeImmediately();
+            }
+        }
+
         private void updateDarkMode(Configuration configuration) {
             boolean next = isNightMode(configuration);
             if (darkMode == next) return;
             cancelHold();
             darkMode = next;
             panel.setBackground(panelBackground());
+            columnDivider.setBackgroundColor(paletteColor(0x18000000, 0x26ffffff));
             search.setTextColor(paletteColor(0xff202426, 0xfff2f4f5));
             search.setHintTextColor(paletteColor(0xff7d8589, 0xffaeb6ba));
             search.setBackground(background(paletteColor(0x12000000, 0x1cffffff), dp(7), Color.TRANSPARENT));
