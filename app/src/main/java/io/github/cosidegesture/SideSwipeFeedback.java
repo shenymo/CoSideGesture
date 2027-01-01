@@ -34,28 +34,63 @@ final class SideSwipeFeedback {
     private volatile int replacedSide = -1;
 
     static final class NativeSlantState {
+        private static final int SLATE_FILL = 0x263344;
+        private static final int ACCENT_FILL = 0x19437D;
+        private static final int TWO_TIER_FILL = 0x1D4278;
+        private static final int MID_BORDER = 0xDCEBFF;
+        private static final int ACCENT_BORDER = 0x7BB8FF;
+        private static final int FLASH_COLOR = 0xD2E8FF;
+
         volatile boolean active;
+        volatile boolean finished;
         volatile int generation;
+        volatile int tierCount = 1;
         volatile float targetAngle;
         volatile int tier = -1;
+        volatile float tierFraction;
         volatile WeakReference<View> viewRef;
 
         private int drawnGeneration = -1;
+        private int lastTier = -1;
         float displayAngle;
-        float displayScale = 1f;
+        float displayTierProgress;
+        private float tierVelocity;
+        float displayFraction;
+        float bounce;
+        private float bounceVelocity;
+        float flash;
+        private boolean exitLatched;
+        private float exitStartBaseReach;
+        private float exitStartEffectiveReach;
         private long lastDrawTimeMs;
 
-        void resetForGesture(boolean enable) {
+        void resetForGesture(boolean enable, int tiers) {
             active = enable;
+            finished = false;
+            tierCount = Math.max(1, Math.min(3, tiers));
             targetAngle = 0f;
             tier = -1;
+            tierFraction = 0f;
             generation++;
         }
 
-        void update(float angle, int newTier) {
-            boolean changed = Math.abs(targetAngle - angle) > 0.05f || tier != newTier;
+        void markFinished() {
+            finished = true;
+            WeakReference<View> ref = viewRef;
+            View target = ref == null ? null : ref.get();
+            if (target != null && target.getVisibility() == View.VISIBLE) {
+                target.postInvalidateOnAnimation();
+            }
+        }
+
+        void update(float angle, int newTier, float fraction) {
+            float clampedFraction = Math.max(0f, Math.min(1f, fraction));
+            boolean changed = Math.abs(targetAngle - angle) > 0.05f
+                    || tier != newTier
+                    || Math.abs(tierFraction - clampedFraction) > 0.01f;
             targetAngle = angle;
             tier = newTier;
+            tierFraction = clampedFraction;
             if (changed) {
                 WeakReference<View> ref = viewRef;
                 View target = ref == null ? null : ref.get();
@@ -72,32 +107,285 @@ final class SideSwipeFeedback {
             }
             long now = SystemClock.uptimeMillis();
             int gen = generation;
+            int curTier = tier;
+            float goalProgress = Math.max(0f, curTier + 1f);
             if (drawnGeneration != gen) {
                 drawnGeneration = gen;
+                lastTier = curTier;
                 displayAngle = targetAngle;
-                displayScale = targetScaleForTier(tier);
+                displayTierProgress = goalProgress;
+                tierVelocity = 0f;
+                displayFraction = tierFraction;
+                bounce = 0f;
+                bounceVelocity = 0f;
+                flash = 0f;
+                exitLatched = false;
                 lastDrawTimeMs = now;
                 return;
             }
+            if (curTier != lastTier) {
+                if (curTier > lastTier && curTier >= 0) {
+                    flash = curTier >= 1 ? 1f : 0.45f;
+                    bounceVelocity += curTier >= 1 ? 16f : 7f;
+                } else if (curTier < lastTier) {
+                    bounceVelocity -= 8f;
+                }
+                lastTier = curTier;
+            }
             float goalAngle = targetAngle;
-            float goalScale = targetScaleForTier(tier);
-            long dt = Math.max(1L, Math.min(50L, now - lastDrawTimeMs));
+            float goalFraction = tierFraction;
+            long dt = Math.max(1L, Math.min(40L, now - lastDrawTimeMs));
             lastDrawTimeMs = now;
-            float factor = 1f - (float) Math.exp(-dt / 45f);
-            displayAngle += (goalAngle - displayAngle) * factor;
-            displayScale += (goalScale - displayScale) * factor;
+            float angleFactor = 1f - (float) Math.exp(-dt / 45f);
+            float fracFactor = 1f - (float) Math.exp(-dt / 55f);
+            displayAngle += (goalAngle - displayAngle) * angleFactor;
+            displayFraction += (goalFraction - displayFraction) * fracFactor;
+            flash = Math.max(0f, flash - dt / 220f);
+
+            float remainingSec = dt / 1000f;
+            while (remainingSec > 0f) {
+                float h = Math.min(0.008f, remainingSec);
+                float progressAcc = 576f * (goalProgress - displayTierProgress) - 48f * tierVelocity;
+                tierVelocity += progressAcc * h;
+                displayTierProgress += tierVelocity * h;
+
+                float bounceAcc = -784f * bounce - 30.8f * bounceVelocity;
+                bounceVelocity += bounceAcc * h;
+                bounce += bounceVelocity * h;
+                remainingSec -= h;
+            }
+            displayTierProgress = Math.max(0f, Math.min(3f, displayTierProgress));
+            bounce = Math.max(-0.35f, Math.min(0.45f, bounce));
+
             boolean settling = Math.abs(goalAngle - displayAngle) > 0.15f
-                    || Math.abs(goalScale - displayScale) > 0.005f;
+                    || Math.abs(goalProgress - displayTierProgress) > 0.003f
+                    || Math.abs(tierVelocity) > 0.015f
+                    || Math.abs(goalFraction - displayFraction) > 0.005f
+                    || Math.abs(bounce) > 0.003f
+                    || Math.abs(bounceVelocity) > 0.02f
+                    || flash > 0.005f;
             if (settling) {
                 navView.postInvalidateOnAnimation();
             } else {
                 displayAngle = goalAngle;
-                displayScale = goalScale;
+                displayTierProgress = goalProgress;
+                tierVelocity = 0f;
+                displayFraction = goalFraction;
+                bounce = 0f;
+                bounceVelocity = 0f;
+                flash = 0f;
             }
         }
 
-        private static float targetScaleForTier(int tier) {
-            return tier <= 0 ? 1f : tier == 1 ? 1.10f : 1.20f;
+        float computeReach(float baseReach, float maxW, float density, boolean exiting) {
+            if (baseReach <= 0.5f) {
+                exitLatched = false;
+                return 0f;
+            }
+            if (exiting || finished) {
+                if (!exitLatched) {
+                    exitLatched = true;
+                    exitStartBaseReach = Math.max(baseReach, 1f);
+                    exitStartEffectiveReach = computeActiveReach(baseReach, maxW, density);
+                }
+                float ratio = Math.max(0f, Math.min(1f, baseReach / exitStartBaseReach));
+                return Math.min(maxW, exitStartEffectiveReach * ratio);
+            }
+            exitLatched = false;
+            return computeActiveReach(baseReach, maxW, density);
+        }
+
+        private float computeActiveReach(float baseReach, float maxW, float density) {
+            float p = displayTierProgress;
+            float armed = clamp01(p);
+            float mid = clamp01(p - 1f);
+            float far = clamp01(p - 2f);
+            float pull = clamp01(baseReach / (18f * density));
+            float pop = bounce * 10.5f * density * pull;
+
+            if (tierCount <= 1) {
+                float boost = 2.5f * density * armed * pull + pop * 0.5f;
+                return Math.max(0f, Math.min(maxW, baseReach + boost));
+            }
+
+            float unarmedCap;
+            float tier0Target;
+            float tier1Target;
+            float tier2Target;
+            if (tierCount == 2) {
+                unarmedCap = Math.min(26f * density, maxW * 0.49f);
+                tier0Target = Math.min(34f * density, maxW * 0.64f);
+                tier1Target = Math.min(50f * density, maxW * 0.94f);
+                tier2Target = tier1Target;
+            } else {
+                unarmedCap = Math.min(25f * density, maxW * 0.47f);
+                tier0Target = Math.min(33f * density, maxW * 0.62f);
+                tier1Target = Math.min(43.5f * density, maxW * 0.81f);
+                tier2Target = Math.min(53.5f * density, maxW * 0.99f);
+            }
+
+            float linearLimit = unarmedCap * 0.75f;
+            float unarmedReach = baseReach <= linearLimit
+                    ? baseReach
+                    : linearLimit + (unarmedCap - linearLimit)
+                            * (1f - 1f / (1f + (baseReach - linearLimit) / (12f * density)));
+
+            float tension = 0f;
+            if (tier == 0) {
+                tension = 2.4f * density * displayFraction;
+            } else if (tier == 1 && tierCount >= 3) {
+                tension = 2.0f * density * displayFraction;
+            }
+
+            float stagedReach = tier0Target
+                    + (tier1Target - tier0Target) * mid
+                    + (tier2Target - tier1Target) * far
+                    + tension;
+            float reach = unarmedReach + (stagedReach * pull - unarmedReach) * armed + pop;
+            return Math.max(0f, Math.min(maxW, reach));
+        }
+
+        float armed() {
+            return clamp01(displayTierProgress);
+        }
+
+        float mid() {
+            return clamp01(displayTierProgress - 1f);
+        }
+
+        float far() {
+            return clamp01(displayTierProgress - 2f);
+        }
+
+        float radiusScale() {
+            float armed = armed();
+            float mid = mid();
+            float far = far();
+            if (tierCount <= 1) {
+                return 1f + 0.02f * armed + 0.03f * bounce;
+            }
+            if (tierCount == 2) {
+                return 0.94f + 0.06f * armed + 0.13f * mid + 0.04f * bounce;
+            }
+            return 0.94f + 0.06f * armed + 0.08f * mid + 0.08f * far + 0.04f * bounce;
+        }
+
+        int fillColor(int baseColor) {
+            int baseRgb = baseColor & 0x00FFFFFF;
+            float mid = mid();
+            float far = far();
+            if (tierCount == 2) {
+                return 0xFF000000 | blendRgb(baseRgb, TWO_TIER_FILL, 0.56f * mid);
+            }
+            int midBlended = blendRgb(baseRgb, SLATE_FILL, 0.45f * mid);
+            return 0xFF000000 | blendRgb(midBlended, ACCENT_FILL, 0.62f * far);
+        }
+
+        int fillAlpha() {
+            float armed = armed();
+            float mid = mid();
+            float far = far();
+            float alpha = 168f + 26f * armed;
+            if (tierCount == 2) {
+                alpha += 38f * mid;
+            } else if (tierCount >= 3) {
+                alpha += 26f * mid + 16f * far;
+            }
+            return Math.max(0, Math.min(255, Math.round(alpha)));
+        }
+
+        int borderColor() {
+            float mid = mid();
+            float far = far();
+            if (tierCount == 2) {
+                return 0xFF000000 | blendRgb(0xFFFFFF, ACCENT_BORDER, 0.92f * mid);
+            }
+            int step1 = blendRgb(0xFFFFFF, MID_BORDER, mid);
+            return 0xFF000000 | blendRgb(step1, ACCENT_BORDER, far);
+        }
+
+        int borderAlpha() {
+            float armed = armed();
+            float mid = mid();
+            float far = far();
+            float alpha = 56f + 28f * armed;
+            if (tierCount == 2) {
+                alpha += 156f * mid;
+            } else if (tierCount >= 3) {
+                alpha += 116f * mid + 45f * far;
+            }
+            alpha += 50f * flash;
+            return Math.max(0, Math.min(255, Math.round(alpha)));
+        }
+
+        float borderWidthDp() {
+            float armed = armed();
+            float mid = mid();
+            float far = far();
+            float width = 0.60f + 0.15f * armed;
+            if (tierCount == 2) {
+                width += 1.15f * mid;
+            } else if (tierCount >= 3) {
+                width += 0.70f * mid + 0.55f * far;
+            }
+            return width + 0.55f * flash;
+        }
+
+        int flashColor() {
+            boolean useAccent = (tierCount == 2 && mid() > 0.1f) || far() > 0.1f;
+            return 0xFF000000 | (useAccent ? ACCENT_BORDER : FLASH_COLOR);
+        }
+
+        int flashAlpha() {
+            return Math.max(0, Math.min(255, Math.round(46f * flash)));
+        }
+
+        float leadInsetDp() {
+            return 16.5f - 1.8f * mid() - 1.2f * far();
+        }
+
+        float chevronAlphaFactor(int index) {
+            if (index == 0) {
+                return (165f + 90f * armed()) / 255f;
+            }
+            if (index == 1) {
+                return (215f / 255f) * mid();
+            }
+            if (index == 2) {
+                return (180f / 255f) * far();
+            }
+            return 0f;
+        }
+
+        float chevronScale(int index) {
+            float mid = mid();
+            float far = far();
+            float pop = Math.max(0f, bounce);
+            if (index == 0) {
+                return 1f + 0.04f * mid + 0.04f * far + 0.12f * pop;
+            }
+            if (index == 1) {
+                return (0.86f + 0.10f * mid + 0.04f * far) * (1f + 0.08f * pop);
+            }
+            return (0.80f + 0.10f * far) * (1f + 0.08f * pop);
+        }
+
+        float chevronBackSteps(int index) {
+            if (index == 0) return 0f;
+            if (index == 1) return 0.35f + 0.65f * mid();
+            return 1.35f + 0.65f * far();
+        }
+
+        private static float clamp01(float value) {
+            return Math.max(0f, Math.min(1f, value));
+        }
+
+        private static int blendRgb(int from, int to, float ratio) {
+            float t = clamp01(ratio);
+            int r = Math.round(((from >> 16) & 0xFF) * (1f - t) + ((to >> 16) & 0xFF) * t);
+            int g = Math.round(((from >> 8) & 0xFF) * (1f - t) + ((to >> 8) & 0xFF) * t);
+            int b = Math.round((from & 0xFF) * (1f - t) + (to & 0xFF) * t);
+            return ((r & 0xFF) << 16) | ((g & 0xFF) << 8) | (b & 0xFF);
         }
     }
 
@@ -105,7 +393,7 @@ final class SideSwipeFeedback {
         int side = gesture.isLeft() ? 0 : 1;
         boolean useNativeSlant = !gesture.isCorner() && !gesture.standalone
                 && gesture.animationStyle == Settings.NATIVE_SLANT;
-        nativeStates[side].resetForGesture(useNativeSlant);
+        nativeStates[side].resetForGesture(useNativeSlant, gesture.tierCount());
         nativeStates[1 - side].active = false;
         main.post(() -> {
             clear();
@@ -120,10 +408,11 @@ final class SideSwipeFeedback {
         float vertical = gesture.verticalDelta();
         float angle = gesture.arrowAngle();
         int tier = selection == null ? -1 : selection.tier();
+        float tierFraction = gesture.tierFraction(tier);
         boolean nativeSlant = !gesture.isCorner() && !gesture.standalone
                 && gesture.animationStyle == Settings.NATIVE_SLANT;
         if (nativeSlant) {
-            nativeStates[gesture.isLeft() ? 0 : 1].update(angle, tier);
+            nativeStates[gesture.isLeft() ? 0 : 1].update(angle, tier, tierFraction);
         }
         boolean moved = gesture.isCorner() ? gesture.movedInCorner(gesture.touchSlop)
                 : inward > gesture.touchSlop;
@@ -136,11 +425,15 @@ final class SideSwipeFeedback {
                 attachAttempted = true;
                 attach(context, gesture, nativeSlant);
             }
-            if (view != null) view.move(inward, vertical, angle, tier, label, eventTime, ending);
+            if (view != null) view.move(inward, vertical, angle, tier, tierFraction, label, eventTime, ending);
         });
     }
 
     void finish(Gesture gesture, boolean committed) {
+        if (!gesture.isCorner() && !gesture.standalone
+                && gesture.animationStyle == Settings.NATIVE_SLANT) {
+            nativeStates[gesture.isLeft() ? 0 : 1].markFinished();
+        }
         main.post(() -> {
             if (current != gesture) return;
             current = null;
@@ -204,16 +497,17 @@ final class SideSwipeFeedback {
         private final float startY;
         private final float density;
         private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint flashPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint outline = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint marker = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint labelBackground = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint labelPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Path shape = new Path();
+        private final NativeSlantState fallbackState;
         private long lastMoveTime;
         private float inward;
         private float vertical;
         private float angle;
-        private float smoothedAngleDeg;
         private int tier = -1;
         private float distanceProgress;
         private String label;
@@ -230,11 +524,18 @@ final class SideSwipeFeedback {
             startY = gesture.startY();
             lastMoveTime = gesture.downTime;
             density = getResources().getDisplayMetrics().density;
+            if (animationStyle == Settings.NATIVE_SLANT && !labelOnly) {
+                fallbackState = new NativeSlantState();
+                fallbackState.resetForGesture(true, gesture.tierCount());
+            } else {
+                fallbackState = null;
+            }
             outline.setStyle(Paint.Style.STROKE);
             outline.setStrokeCap(Paint.Cap.ROUND);
             outline.setStrokeJoin(Paint.Join.ROUND);
             marker.setStrokeCap(Paint.Cap.ROUND);
             marker.setStrokeJoin(Paint.Join.ROUND);
+            flashPaint.setStyle(Paint.Style.FILL);
             if (animationStyle == Settings.FLOATING_ARROW) {
                 outline.setColor(Color.BLACK);
                 outline.setStrokeWidth(dp(5f));
@@ -242,12 +543,12 @@ final class SideSwipeFeedback {
                 marker.setStyle(Paint.Style.STROKE);
                 marker.setStrokeWidth(dp(3f));
             } else if (animationStyle == Settings.NATIVE_SLANT) {
-                fill.setColor(0xff1c1c1c);
+                fill.setColor(0xff2f2f2f);
                 outline.setColor(Color.WHITE);
-                outline.setStrokeWidth(dp(0.5f));
+                outline.setStrokeWidth(dp(0.75f));
                 marker.setColor(Color.WHITE);
                 marker.setStyle(Paint.Style.STROKE);
-                marker.setStrokeWidth(dp(2.2f));
+                marker.setStrokeWidth(dp(2.35f));
             } else {
                 fill.setColor(0xff3c3c3c);
                 outline.setColor(Color.WHITE);
@@ -263,16 +564,18 @@ final class SideSwipeFeedback {
             labelPaint.setTextSize(15f * getResources().getDisplayMetrics().scaledDensity);
         }
 
-        void move(float inward, float vertical, float angle, int tier, String label,
+        void move(float inward, float vertical, float angle, int tier, float tierFraction, String label,
                 long eventTime, boolean ending) {
             this.inward = Math.max(0f, inward);
             long dt = Math.max(1L, eventTime - lastMoveTime);
             float smoothing = 1f - (float) Math.exp(-dt / 30f);
             this.vertical += (vertical - this.vertical) * smoothing;
-            this.smoothedAngleDeg += (angle - this.smoothedAngleDeg) * (1f - (float) Math.exp(-dt / 45f));
             lastMoveTime = eventTime;
             this.angle = (float) Math.toRadians(angle);
             this.label = label;
+            if (fallbackState != null) {
+                fallbackState.update(angle, tier, tierFraction);
+            }
             if (this.tier != tier) {
                 this.tier = tier;
                 if (distanceAnimator != null) distanceAnimator.cancel();
@@ -296,6 +599,7 @@ final class SideSwipeFeedback {
             this.committed = committed;
             label = null;
             if (distanceAnimator != null) distanceAnimator.cancel();
+            if (fallbackState != null) fallbackState.markFinished();
             if (labelOnly) {
                 clear();
                 return;
@@ -334,15 +638,23 @@ final class SideSwipeFeedback {
         }
 
         private void drawNativeSlantFallback(Canvas canvas, float edge, float sign, float opacity) {
-            float maxReach = dp(38.6f);
-            float reach = Math.min(maxReach, inward * 0.36f) * opacity;
+            if (fallbackState == null) return;
+            fallbackState.step(this);
+            float maxRubber = dp(55f);
+            float baseReach = (1f - 1f / (0.55f * inward / maxRubber + 1f)) * maxRubber;
+            float maxW = dp(53.5f);
+            float reach = fallbackState.computeReach(baseReach, maxW, density, false) * opacity;
             if (reach <= 0.5f) return;
-            float radius = dp(104.5f);
-            float offset1 = dp(56f);
-            float offset2 = dp(39f);
+
+            float radiusScale = fallbackState.radiusScale();
+            float radius = dp(104.5f) * radiusScale;
+            float offset1 = dp(56f) * radiusScale;
+            float offset2 = dp(39f) * radiusScale;
             float tipY = Math.max(radius, Math.min(getHeight() - radius, startY + vertical * 0.28f));
-            float clampedDeg = Math.max(-55f, Math.min(55f, smoothedAngleDeg));
-            float sinA = (float) Math.sin(Math.toRadians(clampedDeg));
+            float clampedDeg = Math.max(-55f, Math.min(55f, fallbackState.displayAngle));
+            double rad = Math.toRadians(clampedDeg);
+            float cosA = (float) Math.cos(rad);
+            float sinA = (float) Math.sin(rad);
             float baseShiftY = Math.max(-radius * 0.42f, Math.min(radius * 0.42f, -reach * sinA * 0.9f));
             float baseY = Math.max(radius, Math.min(getHeight() - radius, tipY + baseShiftY));
             float upperOffset2 = offset2 * (1f + 0.14f * sinA);
@@ -353,30 +665,50 @@ final class SideSwipeFeedback {
             shape.moveTo(edge, baseY - radius);
             shape.cubicTo(edge, baseY - (radius - offset1), tipX, tipY - upperOffset2, tipX, tipY);
             shape.cubicTo(tipX, tipY + lowerOffset2, edge, baseY + (radius - offset1), edge, baseY + radius);
-            shape.close();
-            fill.setAlpha(Math.round(191f * opacity));
-            outline.setAlpha(Math.round(77f * opacity));
+
+            fill.setColor(fallbackState.fillColor(0x2F2F2F));
+            fill.setAlpha(Math.round(fallbackState.fillAlpha() * opacity));
             canvas.drawPath(shape, fill);
+
+            int flashAlpha = Math.round(fallbackState.flashAlpha() * opacity);
+            if (flashAlpha > 0) {
+                flashPaint.setColor(fallbackState.flashColor());
+                flashPaint.setAlpha(flashAlpha);
+                canvas.drawPath(shape, flashPaint);
+            }
+
+            outline.setColor(fallbackState.borderColor());
+            outline.setAlpha(Math.round(fallbackState.borderAlpha() * opacity));
+            outline.setStrokeWidth(dp(fallbackState.borderWidthDp()));
             canvas.drawPath(shape, outline);
 
-            float arrowThreshold = dp(18f);
-            if (reach > arrowThreshold) {
-                float arrowAlpha = Math.min(1f, (reach - arrowThreshold) / dp(10f)) * opacity;
-                float iconSize = dp(18f);
-                float iconCenterX = tipX - sign * (dp(8.8f) + iconSize * 0.5f);
-                float scale = tier <= 0 ? 1f : tier == 1 ? 1.10f : 1.20f;
-                float rotateDeg = fromLeft ? smoothedAngleDeg : -smoothedAngleDeg;
-                float arm = dp(4.5f) * scale;
-                marker.setAlpha(Math.round(255f * arrowAlpha));
-                int save = canvas.save();
-                canvas.translate(iconCenterX, tipY);
-                canvas.rotate(rotateDeg);
-                shape.reset();
-                shape.moveTo(-sign * arm * 0.55f, -arm);
-                shape.lineTo(sign * arm * 0.55f, 0f);
-                shape.lineTo(-sign * arm * 0.55f, arm);
-                canvas.drawPath(shape, marker);
-                canvas.restoreToCount(save);
+            float reachFade = Math.max(0f, Math.min(1f, (reach - dp(14f)) / dp(10f))) * opacity;
+            if (reachFade > 0.01f) {
+                float leadInset = Math.min(dp(fallbackState.leadInsetDp()), reach * 0.52f);
+                float leadX = tipX - sign * leadInset;
+                float leadY = tipY;
+                float step = Math.min(dp(7.2f), reach * 0.17f);
+                float dirX = sign * cosA;
+                float dirY = sinA;
+                float rotateDeg = fromLeft ? clampedDeg : -clampedDeg;
+                for (int i = 2; i >= 0; i--) {
+                    float alphaFactor = fallbackState.chevronAlphaFactor(i) * reachFade;
+                    if (alphaFactor <= 0.01f) continue;
+                    float back = fallbackState.chevronBackSteps(i) * step;
+                    float cx = leadX - dirX * back;
+                    float cy = leadY - dirY * back;
+                    float arm = dp(5.2f) * fallbackState.chevronScale(i);
+                    marker.setAlpha(Math.max(0, Math.min(255, Math.round(255f * alphaFactor))));
+                    int save = canvas.save();
+                    canvas.translate(cx, cy);
+                    canvas.rotate(rotateDeg);
+                    shape.reset();
+                    shape.moveTo(-sign * arm * 0.55f, -arm);
+                    shape.lineTo(sign * arm * 0.55f, 0f);
+                    shape.lineTo(-sign * arm * 0.55f, arm);
+                    canvas.drawPath(shape, marker);
+                    canvas.restoreToCount(save);
+                }
             }
         }
 
@@ -463,8 +795,11 @@ final class SideSwipeFeedback {
             float margin = dp(8f);
             float width = Math.min(getWidth() - 2f * margin, labelPaint.measureText(label) + dp(36f));
             if (width <= 0f || getHeight() < height) return;
-            float x = labelOnly ? edge + sign * dp(72f) : edge + sign * ribbonReach();
-            float y = startY + vertical * (labelOnly ? .28f : .58f) - dp(30f);
+            boolean nativeStyle = labelOnly || animationStyle == Settings.NATIVE_SLANT;
+            float tierShift = Math.max(0f, distanceProgress - 1f);
+            float x = nativeStyle ? edge + sign * (dp(72f) + dp(9f) * tierShift)
+                    : edge + sign * ribbonReach();
+            float y = startY + vertical * (nativeStyle ? .28f : .58f) - dp(30f);
             float left = Math.max(margin, Math.min(getWidth() - width - margin, x - width / 2f));
             float top = Math.max(margin, Math.min(getHeight() - height - margin, y - height / 2f));
             canvas.drawRoundRect(left, top, left + width, top + height, height / 2f, height / 2f,

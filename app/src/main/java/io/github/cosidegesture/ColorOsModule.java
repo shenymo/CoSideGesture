@@ -469,19 +469,23 @@ public final class ColorOsModule extends XposedModule {
         private final Field iconPaint;
         private final Field backIcon;
         private final Field gestureState;
+        private final Field exitAnimProcessing;
         private final Field currentPoint;
         private final Field screenWidth;
         private final Field screenHeight;
         private final Field viewOffsetX;
         private final Field viewOffsetY;
         private final Field configuration;
-        private final Field backIconMatrix;
         private final Method getAnimRadius;
         private final Method getBezierControlOffset1;
         private final Method getBezierControlOffsetSwitch2;
         private final Method getIconSize;
         private final ThreadLocal<Path> scratchPath = ThreadLocal.withInitial(Path::new);
         private final ThreadLocal<Matrix> scratchMatrix = ThreadLocal.withInitial(Matrix::new);
+        private final ThreadLocal<Paint> scratchFill = ThreadLocal.withInitial(() -> new Paint(Paint.ANTI_ALIAS_FLAG));
+        private final ThreadLocal<Paint> scratchBorder = ThreadLocal.withInitial(() -> new Paint(Paint.ANTI_ALIAS_FLAG));
+        private final ThreadLocal<Paint> scratchIcon = ThreadLocal.withInitial(() -> new Paint(Paint.ANTI_ALIAS_FLAG));
+        private final ThreadLocal<Paint> scratchFlash = ThreadLocal.withInitial(() -> new Paint(Paint.ANTI_ALIAS_FLAG));
 
         private NativeSlantRenderer(Class<?> navView, ClassLoader loader) throws ReflectiveOperationException {
             getBezierCalculator = Reflect.method(navView, "getBezierCalculator");
@@ -490,6 +494,11 @@ public final class ColorOsModule extends XposedModule {
             iconPaint = Reflect.field(navView, "iconPaint");
             backIcon = Reflect.field(navView, "backIcon");
             gestureState = Reflect.field(navView, "gestureState");
+            Field exitField = null;
+            try {
+                exitField = Reflect.field(navView, "exitAnimProcessing");
+            } catch (ReflectiveOperationException ignored) { }
+            exitAnimProcessing = exitField;
 
             Class<?> calculator = Class.forName(
                     "com.oplus.systemui.navigationbar.gesture.sidegesture.view.animcalculator.BaseBezierCalculator",
@@ -500,7 +509,6 @@ public final class ColorOsModule extends XposedModule {
             viewOffsetX = Reflect.field(calculator, "viewOffsetX");
             viewOffsetY = Reflect.field(calculator, "viewOffsetY");
             configuration = Reflect.field(calculator, "configuration");
-            backIconMatrix = Reflect.field(calculator, "backIconMatrix");
 
             Class<?> configType = configuration.getType();
             getAnimRadius = Reflect.method(configType, "getAnimRadius");
@@ -520,11 +528,6 @@ public final class ColorOsModule extends XposedModule {
 
         boolean draw(View view, Canvas canvas, int pos, SideSwipeFeedback.NativeSlantState state) {
             state.step(view);
-            float displayAngle = state.displayAngle;
-            float displayScale = state.displayScale;
-            if (pos != 0 && Math.abs(displayAngle) < 0.05f && Math.abs(displayScale - 1f) < 0.005f) {
-                return false;
-            }
             try {
                 Object calc = getBezierCalculator.invoke(view);
                 if (calc == null) return false;
@@ -532,18 +535,31 @@ public final class ColorOsModule extends XposedModule {
                 Object config = configuration.get(calc);
                 if (point == null || config == null) return false;
 
+                float density = view.getResources().getDisplayMetrics().density;
                 int width = screenWidth.getInt(calc);
                 int height = screenHeight.getInt(calc);
                 int offsetX = viewOffsetX.getInt(calc);
                 int offsetY = viewOffsetY.getInt(calc);
-                float animRadius = (int) getAnimRadius.invoke(config);
-                float offset1 = (int) getBezierControlOffset1.invoke(config);
-                float offset2 = (int) getBezierControlOffsetSwitch2.invoke(config);
+                boolean exiting = exitAnimProcessing != null && exitAnimProcessing.getBoolean(view);
 
                 float edgeX = pos == 0 ? 0f : width;
-                float reach = Math.max(0f, pos == 0 ? point.x : width - point.x);
+                float sign = pos == 0 ? 1f : -1f;
+                float baseReach = Math.max(0f, pos == 0 ? point.x : width - point.x);
+                float rawW = view.getWidth() > 0 ? view.getWidth() : 55f * density;
+                float maxW = Math.max(1f, rawW - 1.5f * density);
+                float reach = state.computeReach(baseReach, maxW, density, exiting);
+                if (reach <= 0.5f) return true;
+
+                float radiusScale = state.radiusScale();
+                float animRadius = ((int) getAnimRadius.invoke(config)) * radiusScale;
+                float offset1 = ((int) getBezierControlOffset1.invoke(config)) * radiusScale;
+                float offset2 = ((int) getBezierControlOffsetSwitch2.invoke(config)) * radiusScale;
+
+                float displayAngle = state.displayAngle;
                 float clampedDeg = Math.max(-55f, Math.min(55f, displayAngle));
-                float sinA = (float) Math.sin(Math.toRadians(clampedDeg));
+                double rad = Math.toRadians(clampedDeg);
+                float cosA = (float) Math.cos(rad);
+                float sinA = (float) Math.sin(rad);
                 float baseShiftY = Math.max(-animRadius * 0.42f,
                         Math.min(animRadius * 0.42f, -reach * sinA * 0.9f));
                 float maxBaseY = Math.max(animRadius, height - animRadius);
@@ -552,7 +568,7 @@ public final class ColorOsModule extends XposedModule {
                 float lowerOffset2 = offset2 * (1f - 0.14f * sinA);
 
                 float localEdgeX = edgeX - offsetX;
-                float localTipX = point.x - offsetX;
+                float localTipX = localEdgeX + sign * reach;
                 float localTipY = point.y - offsetY;
                 float localBaseY = baseY - offsetY;
 
@@ -566,23 +582,74 @@ public final class ColorOsModule extends XposedModule {
                         localEdgeX, localBaseY + (animRadius - offset1),
                         localEdgeX, localBaseY + animRadius);
 
-                Paint fill = (Paint) bezierPaint.get(view);
-                Paint border = (Paint) borderPaint.get(view);
-                if (fill != null) canvas.drawPath(path, fill);
-                if (border != null) canvas.drawPath(path, border);
+                Paint nativeFill = (Paint) bezierPaint.get(view);
+                if (nativeFill != null) {
+                    Paint fill = scratchFill.get();
+                    fill.set(nativeFill);
+                    fill.setColor(state.fillColor(nativeFill.getColor()));
+                    fill.setAlpha(state.fillAlpha());
+                    canvas.drawPath(path, fill);
+                }
+
+                int flashAlpha = state.flashAlpha();
+                if (flashAlpha > 0) {
+                    Paint flashPaint = scratchFlash.get();
+                    flashPaint.setStyle(Paint.Style.FILL);
+                    flashPaint.setColor(state.flashColor());
+                    flashPaint.setAlpha(flashAlpha);
+                    canvas.drawPath(path, flashPaint);
+                }
+
+                Paint nativeBorder = (Paint) borderPaint.get(view);
+                if (nativeBorder != null) {
+                    Paint border = scratchBorder.get();
+                    border.set(nativeBorder);
+                    border.setColor(state.borderColor());
+                    border.setAlpha(state.borderAlpha());
+                    border.setStrokeWidth(state.borderWidthDp() * density);
+                    canvas.drawPath(path, border);
+                }
 
                 int gState = gestureState.getInt(view);
                 Bitmap icon = (Bitmap) backIcon.get(view);
-                if ((gState == 2 || gState == 1) && icon != null && !icon.isRecycled()) {
-                    Matrix origMatrix = (Matrix) backIconMatrix.get(calc);
-                    Paint iPaint = (Paint) iconPaint.get(view);
-                    if (origMatrix != null && iPaint != null) {
-                        float halfIcon = ((int) getIconSize.invoke(config)) / 2f;
-                        Matrix matrix = scratchMatrix.get();
-                        matrix.set(origMatrix);
-                        matrix.preScale(displayScale, displayScale, halfIcon, halfIcon);
-                        matrix.preRotate(pos == 0 ? 180f + displayAngle : -displayAngle, halfIcon, halfIcon);
-                        canvas.drawBitmap(icon, matrix, iPaint);
+                if ((gState == 2 || gState == 1 || state.tier >= 0)
+                        && icon != null && !icon.isRecycled()) {
+                    Paint nativeIconPaint = (Paint) iconPaint.get(view);
+                    if (nativeIconPaint != null && icon.getWidth() > 0 && icon.getHeight() > 0) {
+                        float reachFade = Math.max(0f, Math.min(1f, (reach - 14f * density) / (10f * density)));
+                        if (reachFade > 0.01f) {
+                            float iconSize = (int) getIconSize.invoke(config);
+                            float baseScaleX = iconSize / icon.getWidth();
+                            float baseScaleY = iconSize / icon.getHeight();
+                            float halfBw = icon.getWidth() * 0.5f;
+                            float halfBh = icon.getHeight() * 0.5f;
+                            float leadInset = Math.min(state.leadInsetDp() * density, reach * 0.52f);
+                            float leadX = localTipX - sign * leadInset;
+                            float leadY = localTipY;
+                            float step = Math.min(7.2f * density, reach * 0.17f);
+                            float dirX = sign * cosA;
+                            float dirY = sinA;
+                            float rotDeg = pos == 0 ? 180f + clampedDeg : -clampedDeg;
+
+                            Paint iPaint = scratchIcon.get();
+                            iPaint.set(nativeIconPaint);
+                            Matrix matrix = scratchMatrix.get();
+                            for (int i = 2; i >= 0; i--) {
+                                float alphaFactor = state.chevronAlphaFactor(i) * reachFade;
+                                if (alphaFactor <= 0.01f) continue;
+                                float back = state.chevronBackSteps(i) * step;
+                                float cx = leadX - dirX * back;
+                                float cy = leadY - dirY * back;
+                                float scale = state.chevronScale(i);
+                                iPaint.setAlpha(Math.max(0, Math.min(255, Math.round(255f * alphaFactor))));
+                                matrix.reset();
+                                matrix.postTranslate(-halfBw, -halfBh);
+                                matrix.postScale(baseScaleX * scale, baseScaleY * scale);
+                                matrix.postRotate(rotDeg);
+                                matrix.postTranslate(cx, cy);
+                                canvas.drawBitmap(icon, matrix, iPaint);
+                            }
+                        }
                     }
                 }
                 return true;

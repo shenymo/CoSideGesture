@@ -188,8 +188,29 @@ final class Gesture {
         return left;
     }
 
+    int tierCount() {
+        return fan || far ? 3 : split ? 2 : 1;
+    }
+
+    float tierFraction(int tier) {
+        if (!state.isTracking()) return 0f;
+        float distance = state.travelDistance();
+        if (tier < 0) {
+            return Math.max(0f, Math.min(1f, distance / Math.max(1f, nearDistance)));
+        }
+        if (tier == 0 && Float.isFinite(middleDistance)) {
+            return Math.max(0f, Math.min(1f,
+                    (distance - nearDistance) / Math.max(1f, middleDistance - nearDistance)));
+        }
+        if (tier == 1 && Float.isFinite(farDistance)) {
+            return Math.max(0f, Math.min(1f,
+                    (distance - middleDistance) / Math.max(1f, farDistance - middleDistance)));
+        }
+        return 0f;
+    }
+
     boolean hasBindings() {
-        int tierCount = fan || far ? 3 : split ? 2 : 1;
+        int tierCount = tierCount();
         for (int tier = 0; tier < tierCount; tier++) {
             for (Selection selection : selections[tier]) {
                 if (selection.action() != Settings.Action.SYSTEM) return true;
